@@ -200,6 +200,39 @@
     "threshold": {
       "type": "number"
     },
+    "wrappers": {
+      "description": "--why: definitions of the package, not recursive, that a command names, and the constants their body's head reaches",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "pos": {
+            "type": "string"
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "written": {
+            "type": "string"
+          },
+          "reaches": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "pos",
+          "name",
+          "reaches"
+        ]
+      }
+    },
     "counts": {
       "type": "boolean"
     },

@@ -302,6 +302,11 @@ jobs:
           cat broken.txt
           grep -q "had errors" broken.txt
           grep -q "^  Broken.lean:1: " broken.txt
+          # --why: a local wrapper hiding the goal's head is named before the library's unfolds
+          # (Examples/ElabWrapper.lean)
+          lake exe leanprof elab --why --out wrapper.json Examples/ElabWrapper.lean | tee wrapper.txt
+          grep -q 'unfold `out` (`rw \[out\]`' wrapper.txt
+          python3 -c "import json,sys; d=json.load(open('wrapper.json')); sys.exit(0 if any(w['name'] == 'ElabWrapper.out' and 'ElabWrapper.step' in w['reaches'] for w in d['wrappers']) else 1)"
           cp .lake/leanprof/elab.json base.json
           lake exe leanprof elab --heartbeats --threshold 0 Examples/ElabHeavy.lean
           lake exe leanprof compare base.json .lake/leanprof/elab.json

@@ -355,6 +355,127 @@ partial def lastCmd (s : Language.Lean.CommandParsedSnapshot) : Language.Lean.Co
   | some n => lastCmd n.get
   | none => s
 
+/-! ## Thin wrappers (`--why`)
+
+A proof can be slow because the goal's head is hidden behind a definition of the
+package itself, a thin wrapper (`def out s := (step s).2`), while the term it is
+compared with has the wrapper's body: `isDefEq` then unfolds the library's
+definitions under it (`step`) instead of the wrapper. For each command, the
+definitions of this package its syntax names that are not recursive, with the
+constants their body's head reaches (through projections and other such
+definitions): `leanprof elab --why` suggests unfolding the wrapper when one of
+those is what the profile shows unfolded at a high cost. -/
+
+/-- Every identifier in `stx`, as written. -/
+partial def identsOf (stx : Syntax) (acc : Array Name := #[]) : Array Name :=
+  match stx with
+  | .ident _ _ n _ => if n.isAnonymous || acc.contains n then acc else acc.push n
+  | .node _ _ args => args.foldl (fun acc a => identsOf a acc) acc
+  | _ => acc
+
+/-- The head constant of a definition's body: under its binders, through `let`s,
+metadata and projections (`(step s).2` is `step`'s). -/
+partial def bodyHead (env : Environment) : Expr → Option Name
+  | .lam _ _ b _ | .letE _ _ _ b _ | .mdata _ b => bodyHead env b
+  | .proj _ _ e => bodyHead env e
+  | e =>
+    match e.getAppFn with
+    | .const f _ =>
+      match env.getProjectionFnInfo? f with
+      | some info =>
+        match e.getAppArgs[info.numParams]? with
+        | some s => bodyHead env s
+        | none => some f
+      | none => some f
+    | .mdata _ b => bodyHead env (mkAppN b e.getAppArgs)
+    | _ => none
+
+/-- A definition of the package being profiled (this file, or a module with the
+same root), safe and not recursive: its body, if so. -/
+def wrapperBody? (env : Environment) (root : Name) (n : Name) : Option Expr := do
+  let .defnInfo d ← env.find? n | none
+  guard (d.safety == .safe)
+  match env.getModuleIdxFor? n with
+  | none => pure ()
+  | some idx =>
+    let some mod := env.header.moduleNames[idx.toNat]? | none
+    guard (mod.getRoot == root)
+  -- a recursive definition is no thin wrapper
+  guard (!d.value.getUsedConstants.contains n)
+  if let some h := bodyHead env d.value then
+    guard (!(h == ``WellFounded.fix || h == ``WellFounded.fixF ||
+      (match h with | .str _ s => s == "brecOn" || s == "rec" || s == "binductionOn" | _ => false)))
+  return d.value
+
+/-- The constants `n`'s body reaches, nearest first: its head, and when that is
+another definition of the package, that one's head, up to `depth` levels. -/
+def reaches (env : Environment) (root : Name) (n : Name) (depth : Nat := 4) : Array Name := Id.run do
+  let mut out : Array Name := #[]
+  let mut cur := n
+  for _ in [0:depth] do
+    let some body := wrapperBody? env root cur | break
+    let some h := bodyHead env body | break
+    if h == cur || out.contains h then break
+    out := out.push h
+    cur := h
+  return out
+
+/-- The package's own definitions that `env` holds, by last component, for the
+identifiers of each command to be matched against. -/
+def packageDefs (env : Environment) (root : Name) : Std.HashMap String (Array Name) := Id.run do
+  let mut out : Std.HashMap String (Array Name) := {}
+  let add (out : Std.HashMap String (Array Name)) (n : Name) : Std.HashMap String (Array Name) :=
+    if n.isInternal then out else
+    match n with
+    | .str _ s => out.insert s ((out.getD s #[]).push n)
+    | _ => out
+  out := env.constants.foldStage2 (fun o n ci => match ci with | .defnInfo _ => add o n | _ => o) out
+  for mod in env.header.moduleNames, data in env.header.moduleData do
+    unless mod.getRoot == root do continue
+    for n in data.constNames do
+      if let some (.defnInfo _) := env.find? n then out := add out n
+  return out
+
+/-- Does `full` end with the components of `written` (`out`, `Foo.out` for `A.Foo.out`)? -/
+def endsWithName (full written : Name) : Bool :=
+  match full, written with
+  | _, .anonymous => true
+  | .str p s, .str q t => s == t && endsWithName p q
+  | .num p i, .num q j => i == j && endsWithName p q
+  | _, _ => false
+
+/-- For each command: the thin wrappers it names, as `leanprof-wrapper` messages.
+The snapshots of a command-line run do not keep the commands' syntax: the file is
+parsed again, with the final environment's parsers. -/
+partial def emitWrappers (inputCtx : Parser.InputContext) (env : Environment) (opts : Options) (root : Name)
+    (start : Parser.ModuleParserState) : IO Unit := do
+  let defs := packageDefs env root
+  if defs.isEmpty then return
+  let pmctx : Parser.ParserModuleContext := { env, options := opts }
+  let mut st := start
+  let mut msgs : MessageLog := {}
+  repeat
+    let (stx, st', msgs') := Parser.parseCommand inputCtx pmctx st msgs
+    msgs := msgs'
+    if st'.pos == st.pos || Parser.isTerminalCommand stx then break
+    st := st'
+    let some p := stx.getPos? | continue
+    let mut seen : Array Name := #[]
+    for w in identsOf stx do
+      let some last := (match w with | .str _ s => some s | _ => none) | continue
+      for n in defs.getD last #[] do
+        unless endsWithName n w && !seen.contains n do continue
+        seen := seen.push n
+        let r := reaches env root n
+        if r.isEmpty then continue
+        let q := inputCtx.fileMap.toPosition p
+        let e := inputCtx.fileMap.toPosition ((stx.getTailPos?).getD p)
+        IO.println (Json.mkObj [("severity", "information"),
+          ("pos", Json.mkObj [("line", q.line), ("column", q.column)]),
+          ("endPos", Json.mkObj [("line", e.line), ("column", e.column)]),
+          ("data", Json.str ("leanprof-wrapper " ++ (Json.mkObj [("name", Json.str n.toString),
+            ("written", Json.str w.toString), ("reaches", Json.arr (r.map (Json.str ·.toString)))]).compress))]).compress
+
 def run (a : Args) : IO UInt32 := do
   initSearchPath (← findSysroot)
   unsafe enableInitializersExecution
@@ -412,7 +533,9 @@ def run (a : Args) : IO UInt32 := do
         | none => lastPos.get
       emitTrace c pos t
   -- the kernel's work on the last declarations
-  let _ ← IO.wait (lastCmd first.get).elabSnap.resultSnap.get.cmdState.env.checked
+  let finalEnv := (lastCmd first.get).elabSnap.resultSnap.get.cmdState.env
+  let _ ← IO.wait finalEnv.checked
+  if a.why then emitWrappers inputCtx finalEnv opts' mainModule.getRoot parserState
   -- `--why`: the whole range of each `simp` (its suggestion's message covers its first word)
   for (s, e, kind) in ← ranges.get do
     let p := c.fm.toPosition ⟨s⟩

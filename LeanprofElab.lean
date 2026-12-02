@@ -483,6 +483,10 @@ structure Acc where
   /-- Where each command starts and ends, when Lean says (`--why`): (file, line) ↦
   (column, end line, end column). -/
   cmdEnds : Std.HashMap (String × Nat) (Nat × Nat × Nat) := {}
+  /-- The thin wrappers each command names (`--why`, from the driver): file, the
+  command's first and last line, and the driver's description (JSON: `name`,
+  `written`, `reaches`). -/
+  wrappers : Array (String × Nat × Nat × String) := #[]
 
 /-- `s` without whitespace. -/
 def squash (s : String) : String := String.ofList (s.toList.filter fun c => !c.isWhitespace)
@@ -800,7 +804,7 @@ def Acc.merge (a b : Acc) : Acc := Id.run do
     unless r.tacticRanges.contains k do r := { r with tacticRanges := r.tacticRanges.insert k v }
   r := { r with suggestions := r.suggestions ++ b.suggestions,
                 tacRanges := b.tacRanges.fold (·.insert · ·) r.tacRanges,
-                measures := r.measures ++ b.measures, cmdEnds := b.cmdEnds.fold (·.insert · ·) r.cmdEnds }
+                measures := r.measures ++ b.measures, wrappers := r.wrappers ++ b.wrappers, cmdEnds := b.cmdEnds.fold (·.insert · ·) r.cmdEnds }
   for (k, c) in b.lines do
     -- lines are per file: no two files share a key
     r := { r with lines := r.lines.insert k c }
@@ -1084,6 +1088,10 @@ partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Ac
       else if suggestionHeader d then
         let (l, c) := at_ "pos"
         acc.modify fun a => { a with suggestions := a.suggestions.push (file, l, c, d) }
+      else if d.startsWith "leanprof-wrapper " then
+        let (l, _) := at_ "pos"
+        let (el, _) := at_ "endPos"
+        acc.modify fun a => { a with wrappers := a.wrappers.push (file, l, el, (d.drop 17).toString) }
       else if d.startsWith "leanprof-range " then
         let (l, c) := at_ "pos"
         let (el, ec) := at_ "endPos"
@@ -1780,6 +1788,11 @@ def main (argv : List String) : IO UInt32 := do
       ("complete", Json.bool failed.isEmpty),
       ("why", Json.bool o.why), ("simp_suggestions", Json.arr suggestions),
       ("termination_suggestions", Json.arr measures),
+      -- `--why`: the package's own thin wrappers each command names, and what their bodies reach
+      ("wrappers", Json.arr (acc.wrappers.filterMap fun (f, l, el, d) => do
+        let j ← (Json.parse d).toOption
+        pure (Json.mkObj [("pos", Json.str s!"{f}:{l}"), ("end_line", toJson el), ("name", j.getObjValD "name"),
+          ("written", j.getObjValD "written"), ("reaches", j.getObjValD "reaches")]))),
       ("timing", Json.mkObj [("build_ns", toJson (tBuilt - tStart)), ("profile_ns", toJson (tProfiled - tBuilt)),
         ("report_ns", toJson (tEnd - tProfiled)), ("jobs", toJson (min jobs files.size))])])
   -- `--max-heartbeats N`: every declaration above the budget, also in the report

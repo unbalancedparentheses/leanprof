@@ -44,6 +44,35 @@ def report : Json := Json.mkObj [
       ("amount", toJson (300000 : Nat)), ("count", toJson (1 : Nat)), ("variants", toJson (1 : Nat)),
       ("not_applicable", Json.str "")]])]
 
+/-- The case behind the `wrapper` finding (a proof in plumb): `exact h` where the goal
+reads `(rtlOut ins m t).bvs 8 "uo_out"` and `h` has `rtlOut`'s body, `(stepDesign ...).2`.
+`isDefEq` unfolded the projection `HEnv.bvs` (50%) and `whnf` reduced the library's
+`stepDesign` (45%); `rtlOut` and `rtlStep` are wrappers of the package reaching
+`stepDesign` (`rtlStep` through `rtlOut`), `chipOutputs` reaches something else. A
+declaration of 7 ms sits next to the 115 s one. -/
+def wrapperReport : Json := Json.mkObj [
+  ("elab", Json.bool true), ("unit", Json.str "ns"), ("why", Json.bool true),
+  ("scopes", Json.arr #[
+    Json.mkObj [("pos", Json.str "R.lean:20"), ("name", Json.str "theorem rtl_uo_eq"), ("key", Json.str "R.lean rtl_uo_eq"),
+      ("total_ns", toJson (115000000000 : Nat)), ("elab_ns", toJson (115000000000 : Nat)), ("kernel_ns", toJson (0 : Nat)),
+      ("causes", Json.arr #[
+        Json.mkObj [("name", Json.str "LambdaHDL.HEnv.bvs"), ("kind", Json.str "unfold"), ("amount", toJson (57500000000 : Nat)),
+          ("count", toJson (2 : Nat)), ("where", Json.str ".lake/packages/lambda-hdl/LambdaHDL/Core/Expr.lean:19")],
+        Json.mkObj [("name", Json.str "LambdaHDL.stepDesign"), ("kind", Json.str "whnf"), ("amount", toJson (51750000000 : Nat)),
+          ("count", toJson (2 : Nat)), ("where", Json.str ".lake/packages/lambda-hdl/LambdaHDL/Core/Module.lean:407")]]),
+      ("repeated", Json.arr #[]), ("counts", Json.arr #[])],
+    Json.mkObj [("pos", Json.str "R.lean:40"), ("name", Json.str "theorem tiny"), ("key", Json.str "R.lean tiny"),
+      ("total_ns", toJson (7000000 : Nat)), ("elab_ns", toJson (7000000 : Nat)), ("kernel_ns", toJson (0 : Nat))]]),
+  ("wrappers", Json.arr #[
+    Json.mkObj [("pos", Json.str "R.lean:19"), ("end_line", toJson (26 : Nat)), ("name", Json.str "Plumb.chipOutputs"),
+      ("written", Json.str "chipOutputs"), ("reaches", toJson #["Plumb.outputsOf"])],
+    Json.mkObj [("pos", Json.str "R.lean:19"), ("end_line", toJson (26 : Nat)), ("name", Json.str "Plumb.rtlStep"),
+      ("written", Json.str "rtlStep"), ("reaches", toJson #["LambdaHDL.stepDesign"])],
+    Json.mkObj [("pos", Json.str "R.lean:19"), ("end_line", toJson (26 : Nat)), ("name", Json.str "Plumb.rtlOut"),
+      ("written", Json.str "rtlOut"), ("reaches", toJson #["Plumb.rtlStep", "LambdaHDL.stepDesign"])],
+    Json.mkObj [("pos", Json.str "R.lean:40"), ("end_line", toJson (41 : Nat)), ("name", Json.str "Plumb.rtlOut"),
+      ("written", Json.str "rtlOut"), ("reaches", toJson #["Plumb.rtlStep", "LambdaHDL.stepDesign"])]])]
+
 def isOk {α ε} : Except ε α → Bool
   | .ok _ => true
   | .error _ => false
@@ -131,6 +160,21 @@ def cases : List (String × Bool × String) :=
      let v := Experiment.combinePaired #[("case 0", fast), ("case 1", slow)]
      !v.keep && v.worse == #["case 1: paired time +4%"] &&
        (Experiment.combinePaired #[("case 0", fast)]).better == #["paired time -5%"], ""),
+   ("elab --why: unfold the package's own wrapper first",
+     let ws := (ElabWhy.analyze wrapperReport)[0]!.2
+     let w := ws.filter (·.cause == "wrapper")
+     let firstUnfold := (ws.findIdx? fun f => f.cause == "unfold" || f.cause == "whnf").getD 0
+     ws[0]?.map (·.cause) == some "wrapper" && w.size == 1 && w[0]!.subject == "`Plumb.rtlOut`" &&
+       (w[0]!.suggestion.splitOn "`rw [rtlOut]`").length > 1 && w[0]!.basis == "hypothesis" &&
+       (ws.findIdx? (·.cause == "wrapper")).getD 99 < firstUnfold &&
+       (ws.filter (·.cause == "unfold")).size == 1 && (ws.filter (·.cause == "whnf")).size == 1,
+     toString (((ElabWhy.analyze wrapperReport)[0]!.2.map (·.cause)).toList)),
+   ("elab --why: no wrapper finding without a costly unfold it reaches",
+     (ElabWhy.analyze report).all fun (_, fs) => !fs.any (·.cause == "wrapper"), ""),
+   ("elab --why: declarations far cheaper than the costliest in one line",
+     let t := ElabWhy.text wrapperReport
+     (t.splitOn "R.lean:40").length == 1 && (t.splitOn "1 more declaration").length == 2 &&
+       (t.splitOn "no cause stands out").length == 1, ""),
    ("judge: an incomplete heartbeat profile is no improvement",
      (Judge.judge (hb [("a", 100000)]) { (hb [("a", 10000)]) with heartbeatsComplete := false } (judgeTime := false)).better.isEmpty, "")]
 

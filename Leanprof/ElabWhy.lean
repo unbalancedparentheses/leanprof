@@ -255,8 +255,8 @@ def repeatedAdvice (cls op : String) : String :=
 
 /-- The findings for one declaration (`sc`, a scope of the report), costliest
 first. `ranges` and `suggestions` are those inside the declaration. -/
-def findingsOf (hb : Bool) (sc : Json) (ranges suggestions : Array Json) (measures : Array Json := #[]) :
-    Array Finding := Id.run do
+def findingsOf (hb : Bool) (sc : Json) (ranges suggestions : Array Json) (measures : Array Json := #[])
+    (wrappers : Array Json := #[]) : Array Finding := Id.run do
   let total := jnum sc "total_ns"
   if total <= 0 then return #[]
   let amt := fmtAmt hb
@@ -423,7 +423,63 @@ def findingsOf (hb : Bool) (sc : Json) (ranges suggestions : Array Json) (measur
       observed := #[s!"`grind` at {jstr r "range"} took {amt a} ({share a})"],
       suggestion := "`grind?` prints a `grind only [...]` call with the theorems this proof used, " ++
         "which limits the search" }
-  return out.qsort fun a b => a.amount > b.amount
+  let sorted := out.qsort fun a b => a.amount > b.amount
+  -- a thin wrapper of this package in front of what was unfolded: unfolding it is the
+  -- cheap fix to try first, so it goes before the unfold and whnf findings
+  let wrapped := wrapperFindings amt share sc wrappers sorted
+  if wrapped.isEmpty then return sorted
+  let mut res : Array Finding := #[]
+  let mut placed := false
+  for f in sorted do
+    if !placed && (f.cause == "unfold" || f.cause == "whnf" || f.cause == "decide") then
+      res := res ++ wrapped
+      placed := true
+    res := res.push f
+  return if placed then res else wrapped ++ res
+where
+  /-- The constants an unfold or whnf finding (or a `decide`'s `whnf` work) is about. -/
+  unfolded (fs : Array Finding) : Array (String × Finding) :=
+    fs.filterMap fun f => if (f.cause == "unfold" || f.cause == "whnf") && f.subject.length > 2 then
+      some ((f.subject.drop 1 |>.dropEnd 1).toString, f) else none
+  /-- For each wrapper (`elab --why`'s `wrappers`: a definition of this package, not
+  recursive, named in the declaration) whose body reaches a constant unfolded at a high
+  cost: unfold the wrapper first. A wrapper another one reaches is left out (the outer
+  one is what hides the head). -/
+  wrapperFindings (amt share : Float → String) (sc : Json) (wrappers : Array Json) (fs : Array Finding) :
+      Array Finding := Id.run do
+    let costly := unfolded fs
+    if costly.isEmpty then return #[]
+    let reachOf (w : Json) : Array String := (jarr w "reaches").filterMap (·.getStr?.toOption)
+    let mut cands : Array (Json × String × Finding) := #[]
+    for w in wrappers do
+      let name := jstr w "name"
+      if cands.any (jstr ·.1 "name" == name) then continue
+      let r := reachOf w
+      -- the costliest constant it reaches
+      if let some (c, f) := costly.find? (fun (c, _) => r.contains c && c != name) then
+        cands := cands.push (w, c, f)
+    let all := cands
+    let outer := all.filter fun (w, _, _) => !all.any fun (v, _, _) => (reachOf v).contains (jstr w "name")
+    let causes := jarr sc "causes"
+    return (outer.toList.take 2).toArray.map fun (w, c, f) =>
+      let written := jstr w "written"
+      let name := jstr w "name"
+      let r := reachOf w
+      let chain := (r.toList.takeWhile (· != c)).map (s!"`{·}`")
+      let seen := causes.find? fun x => jstr x "name" == name
+      { cause := "wrapper", amount := f.amount, subject := s!"`{name}`",
+        observed := #[s!"this declaration names `{written}`, a definition of this package with no recursion " ++
+            s!"whose body is {if chain.isEmpty then s!"`{c}` applied (under projections)" else
+              s!"{", then ".intercalate chain}, which reaches `{c}`"}",
+          s!"{if f.cause == "unfold" then "`isDefEq` unfolded" else "`whnf` reduced"} `{c}` at a cost of " ++
+            s!"{amt f.amount} ({share f.amount}): see below"] ++
+          (match seen with
+            | some x => #[s!"`isDefEq` or `whnf` also unfolded `{name}` {(jnum x "count").toUInt64}×"]
+            | none => #[]),
+        suggestion := s!"unfold `{written}` (`rw [{written}]`, `unfold {written}` or `simp only [{written}]`) before " ++
+          "the step that unifies, so both sides meet syntactically: when the other side already has its body, " ++
+          s!"the terms are then the same and nothing below `{c}` needs evaluating. Try this before making " ++
+          s!"`{c}` irreducible" }
 
 /-- The costliest `top` declarations of an `elab` report, each with its findings. -/
 def analyze (r : Json) (top : Nat := 10) : Array (Json × Array Finding) := Id.run do
@@ -452,11 +508,19 @@ def analyze (r : Json) (top : Nat := 10) : Array (Json × Array Finding) := Id.r
   for m in jarr r "termination_suggestions" do
     let o := owner (jstr m "pos")
     measOf := measOf.insert o ((measOf.getD o #[]).push m)
+  -- the wrappers a command names: every declaration that starts inside the command
+  -- (`set_option ... in theorem t` is one command, and two declarations' lines)
+  let wrappers := jarr r "wrappers"
+  let wrappersOf (pos : String) : Array Json :=
+    let (f, l) := splitPos pos
+    wrappers.filter fun w =>
+      let (wf, wl) := splitPos (jstr w "pos")
+      wf == f && wl ≤ l && l ≤ max wl (jnum w "end_line").toUInt64.toNat
   let sorted := scopes.qsort fun a b => jnum a "total_ns" > jnum b "total_ns" ||
     (jnum a "total_ns" == jnum b "total_ns" && jstr a "pos" < jstr b "pos")
   return (sorted.toList.take top).toArray.map fun sc =>
     let pos := jstr sc "pos"
-    (sc, findingsOf hb sc (rangesOf.getD pos #[]) (suggOf.getD pos #[]) (measOf.getD pos #[]))
+    (sc, findingsOf hb sc (rangesOf.getD pos #[]) (suggOf.getD pos #[]) (measOf.getD pos #[]) (wrappersOf pos))
 
 def whyJson (r : Json) (top : Nat := 10) : Json :=
   let hb := jstr r "unit" == "heartbeats"
@@ -469,6 +533,10 @@ def whyJson (r : Json) (top : Nat := 10) : Json :=
         ("kernel", toJson (jnum sc "kernel_ns")), ("unit_label", Json.str (if hb then "heartbeats" else "ns")),
         ("findings", Json.arr (fs.map (·.toJson total)))]))]
 
+/-- A declaration that cost less than this share of the costliest one is not explained
+in the text (it is in the JSON): next to a 100 s proof, a 7 ms one is noise. -/
+def minorShare : Float := 0.01
+
 /-- The findings as text, for `elab --why` and `explain` on an `elab` report. -/
 def text (r : Json) (top : Nat := 10) : String := Id.run do
   let hb := jstr r "unit" == "heartbeats"
@@ -479,9 +547,13 @@ def text (r : Json) (top : Nat := 10) : String := Id.run do
     "   which `leanprof fix --elab` applies and checks; the rest are hypotheses nothing has checked)\n"
   let mut k := 0
   let mut any := false
+  -- declarations too cheap next to the costliest to be worth reading: one line for all
+  let first := ((decls[0]?.map fun (sc, _) => jnum sc "total_ns")).getD 0
+  let minor := decls.filter fun (sc, _) => jnum sc "total_ns" < first * minorShare
   for (sc, fs) in decls do
-    k := k + 1
     let total := jnum sc "total_ns"
+    if total < first * minorShare then continue
+    k := k + 1
     let parts := (if jnum sc "kernel_ns" > 0 then s!", kernel {amt (jnum sc "kernel_ns")}" else "")
     out := out ++ s!"\n  {k}. {amt total}  {jstr sc "pos"}  {String.ofList ((jstr sc "name").toList.take 60)}\n" ++
       s!"     elaboration {amt (jnum sc "elab_ns")}{parts}\n"
@@ -496,6 +568,10 @@ def text (r : Json) (top : Nat := 10) : String := Id.run do
         out := out ++ "       observed   " ++ ((wrap s!"{ind}{o}" ind).drop ind.length).toString ++ "\n"
       let sg := s!"{f.suggestion}{if f.basis == "mechanical" then " [mechanical]" else ""}"
       out := out ++ "       suggested  " ++ ((wrap s!"{ind}{sg}" ind).drop ind.length).toString ++ "\n"
+  if !minor.isEmpty then
+    let most := minor.foldl (fun m (sc, _) => max m (jnum sc "total_ns")) 0
+    out := out ++ s!"\n  ({minor.size} more {if minor.size == 1 then "declaration" else "declarations"} among the costliest, " ++
+      s!"each under {(minorShare * 100).toUInt64}% of the first (at most {amt most}): left out; `leanprof explain --elab --json` lists them)\n"
   if !any && !(jarr r "simp_suggestions").isEmpty then
     out := out ++ "\n  (no `simp` call costs 2% or more of its declaration)\n"
   if !(r.getObjValAs? Bool "complete").toOption.getD true then

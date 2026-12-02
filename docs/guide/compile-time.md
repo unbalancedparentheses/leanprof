@@ -83,6 +83,7 @@ the others are hypotheses that nothing has checked.
 |---|---|---|
 | `simp-set` | a `simp`, `simp_all`, `simpa` or `dsimp` call costing 2% or more of its declaration, and the lemmas it used | `simp only [...]` with Lean's own list for that call (`[mechanical]`). Not offered for a call already restricted with `only`, one run on several goals with different lemma lists (`<;>`), one that spans lines with a tactic block inside, or a `simp` a macro runs |
 | `termination` | `decreasing_tactic` run once per measure Lean tried (no `termination_by`), and the measure it found | that measure as a `termination_by` clause after the proof (`[mechanical]`). Not offered for `mutual` or `where` declarations, nor when a clause is there already |
+| `wrapper` | a definition of this package, not recursive, that the declaration names (`def out s := (step s).2`) and whose body reaches a definition `isDefEq` or `whnf` unfolded at a high cost (`step`) | unfold the wrapper (`rw [out]`, `unfold out`, `simp only [out]`) before the step that unifies: when the other side already has its body, both sides meet syntactically and nothing below it is evaluated. Listed before the `unfold`/`whnf` findings it explains: cheaper and safer to try than making the library's definition irreducible ([example](../../Examples/ElabWrapper.lean)) |
 | `unfold`, `whnf` | `isDefEq` or `whnf` unfolding a definition, how often, and the work that followed | for a definition of this project: `@[irreducible]` with a lemma that unfolds it, or a `@[simp]` lemma about it; otherwise `attribute [local irreducible] f in`, or rewriting with its equations first |
 | `instance-failed` | an instance search that failed, how often and at what cost (searches with a metavariable, still being elaborated, are left out) | declare the instance (or `haveI` in the proof), or give explicitly the term that asks for it |
 | `instance` | an instance tried at a high cost | a priority for the instance that should apply, or a local instance |
@@ -128,8 +129,14 @@ and each file's `errors` and `first_error`), `--why` says so, and nothing
 judges such a profile as an improvement: `experiment` (and so `fix --elab`)
 returns INCONCLUSIVE, and `judge` does not compare the heartbeats of a
 `measure --heartbeats-files` summary made from one. `elab.json` has them as
-`simp_suggestions` and `termination_suggestions`, and failed instance
-searches per declaration as `instances_failed`.
+`simp_suggestions` and `termination_suggestions`, the wrappers each command
+names as `wrappers` (found by the driver, in the environment after the file:
+without it there are none), and failed instance searches per declaration as
+`instances_failed`.
+
+The text leaves out declarations that cost under 1% of the costliest one (a
+7 ms proof next to a 115 s one) and says how many it left out; `explain
+--elab --json` still lists them.
 
 ## A heartbeat budget: `--max-heartbeats`
 

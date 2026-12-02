@@ -6,6 +6,32 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
 
 ## [Unreleased]
 
+### `elab --why`: unfold your own wrapper first
+
+- A new finding, `wrapper`: when a declaration names a definition of the
+  package itself, not recursive, whose body reaches a definition `isDefEq`
+  or `whnf` unfolded at a high cost, `--why` suggests unfolding the wrapper
+  (`rw [X]`, `unfold X`, `simp only [X]`) before the step that unifies,
+  ahead of the `attribute [local irreducible]` advice for the library's
+  definition. The case: in a proof whose goal read `(rtlOut ins m t).bvs 8
+  "uo_out"` and whose hypothesis had `rtlOut`'s body, `exact h` ran out of
+  heartbeats (115 s profiled) while `isDefEq` unfolded the projection
+  `HEnv.bvs` and `whnf` evaluated the library's `stepDesign`; `rw [rtlOut]`
+  first took milliseconds. The driver (with `--why`) parses each command
+  again after the file, matches the identifiers it names against the
+  package's definitions (this file, or modules with the same root) and
+  writes their body's head chain; `elab.json` has them as `wrappers`. A
+  hypothesis, labelled as such: `fix --elab` does not try it (where to
+  insert the `rw` is a guess). Example:
+  [Examples/ElabWrapper.lean](Examples/ElabWrapper.lean) (`exact h` about
+  100 ms, with `rw [out]` under 2 ms).
+- `--why` leaves declarations under 1% of the costliest one out of its
+  text, in one line saying how many (they no longer each read "no cause
+  stands out"); `explain --elab --json` still lists them.
+- `elab`: stdout is flushed before the summary of files with errors goes to
+  stderr, so that the two no longer interleave in the middle of a line of
+  the report.
+
 ### `explain --static --ir-dir DIR --src-dir DIR`: another build's C
 
 - `explain --static` scans the C under `--ir-dir DIR` instead of
