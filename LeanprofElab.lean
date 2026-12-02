@@ -1796,6 +1796,9 @@ def main (argv : List String) : IO UInt32 := do
   if o.why then
     IO.print (ElabWhy.text report (min o.top 10))
   if !failed.isEmpty then
+    -- the report so far is on stdout, which is buffered: out first, so that the two streams
+    -- shown in one terminal do not interleave in the middle of a line
+    (← IO.getStdout).flush
     IO.eprintln s!"\nleanprof: {failed.size} {if failed.size == 1 then "file" else "files"} had errors (costs stop at the error); the first of each:"
     for (f, c) in failed.toList.take 10 do
       IO.eprintln s!"  {f}:{(c.firstError.replace "\n" " ").trimAscii}"
