@@ -68,8 +68,29 @@ Lake takes only from the lakefile (`buildDir`); a copy of the workspace's
 build would cost a copy of `.lake/build` (611 MB for concrete) per run.
 `scripts/interrupt-check.py` (CI) checks each signal. `--no-deps` sets aside only the root
 package's objects: faster when the dependencies are large, but copies inside
-them are not counted (unless they were never built, in which case Lake
-builds them through the wrapper and leanprof leaves them so).
+them are not counted. A dependency Lake compiles anyway (never built, or out
+of date) is compiled through the wrapper: leanprof lists each dependency's
+objects before the build (`<package>/.lake/leanprof/kept-objects`) and
+afterwards removes every object that is not as listed, with Lake's records
+of it, so the next `lake build` compiles it normally.
+
+Lake's artifact cache (Lean 4.2x and later; read by default, written when
+`LAKE_ARTIFACT_CACHE` or `enableArtifactCache` is on) keys a C object by
+inputs that do not include `LEAN_CC`. With it, an instrumented build would
+take the normal objects from the cache (and count nothing), and the
+instrumented ones it wrote would come back in a later plain build, in this
+project or any other copy of it. So the instrumented build gets a cache of
+its own, `.lake/leanprof/lake-cache`, empty at the start and deleted with
+the instrumented objects.
+
+Every object the wrapper compiles carries the text `leanprof: instrumented
+object` ([`c/instrumented.h`](../../c/instrumented.h)). `leanprof doctor`
+looks for it in the build of every package, dependencies included (in a
+project that does not depend on leanprof, also for any reference to
+leanprof's runtime, which objects of older versions have), and removes what
+it finds with Lake's records, so the next `lake build` compiles normal
+objects: the state an older leanprof could leave, or a build with
+`LEAN_CC` set to the wrapper by hand.
 
 ## Self-check: is copy detection working?
 

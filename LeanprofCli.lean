@@ -51,7 +51,8 @@ def commands : List (String × String × String) := [
     "or --out FILE, also saves it to FILE). Memory (peak, per scope) is always sampled.\n" ++
     "Works in any Lake project: leanprof's runtime is compiled for the project's Lean version.\n" ++
     "Dependencies are rebuilt with the probes too (their normal build is put back afterwards, so\n" ++
-    "nothing is recompiled after); --no-deps rebuilds only this package (faster with large ones).\n" ++
+    "nothing is recompiled after; a dependency --no-deps leaves alone that Lake compiles anyway is removed\n" ++
+    "afterwards); --no-deps rebuilds only this package (faster with large ones).\n" ++
     "--core also sees copies, tasks (and with --allocs, allocations) inside Lean's precompiled\n" ++
     "libraries, by linking against copies rewritten with llvm-objcopy (cached in .lake/leanprof/core).\n" ++
     "--all-copies lists copies of constants and of empty or tiny values row by row (summarized\n" ++
@@ -418,33 +419,110 @@ partial def moveObjects (src dst : FilePath) : IO Nat := do
       n := n + 1
   return n
 
+/-- With `--no-deps`, where a dependency's objects are listed as they were
+before the instrumented build: those it compiles through the wrapper (never
+built before, or out of date) are the ones that differ afterwards. -/
+def keptList (pkg : FilePath) : FilePath := pkg / ".lake" / "leanprof" / "kept-objects"
+
+/-- The compiled objects under `dir` (`*.c.o*`, with Lake's trace files), each as
+`path<TAB>size<TAB>modified`: what tells an object left in place from one a
+build wrote. -/
+partial def objectStamps (dir : FilePath) : IO (Array String) := do
+  unless ← dir.isDir do return #[]
+  let mut out := #[]
+  for e in ← dir.readDir do
+    if ← e.path.isDir then out := out ++ (← objectStamps e.path)
+    else if (e.fileName.splitOn ".c.o").length > 1 then
+      let m ← e.path.metadata
+      out := out.push s!"{e.path}\t{m.byteSize}\t{m.modified.sec}.{m.modified.nsec}"
+  return out
+
+/-- Lake's artifact cache for instrumented builds: empty at the start of each,
+deleted with the instrumented objects. Lake keys a C object in its cache by
+its inputs, which do not include `LEAN_CC`: with the user's cache, an
+instrumented build would get normal objects from it (and count nothing), and
+a later plain build anywhere would get the instrumented ones written to it. -/
+def instrumentedCache : IO FilePath := return (← IO.currentDir) / ".lake" / "leanprof" / "lake-cache"
+
 /-- Put back the normal objects of every package a previous instrumented
-build set aside (none if there was none): the instrumented ones go. Run
+build set aside (none if there was none): the instrumented ones go, and with
+`--no-deps`, every object a dependency did not have before the build. Run
 after profiling, and before, in case a run was interrupted or used `--keep`. -/
 def restoreObjects : IO Unit := do
   for pkg in ← workspacePackages do
+    let ir := pkg / ".lake" / "build" / "ir"
     let stash := stashDir pkg
-    unless ← stash.isDir do continue
-    discard <| removeObjects (pkg / ".lake" / "build" / "ir")
-    discard <| moveObjects stash (pkg / ".lake" / "build" / "ir")
-    IO.FS.removeDirAll stash
+    if ← stash.isDir then
+      discard <| removeObjects ir
+      discard <| moveObjects stash ir
+      IO.FS.removeDirAll stash
+    let kept := keptList pkg
+    if ← kept.pathExists then
+      let before := Std.HashSet.ofList ((← IO.FS.readFile kept).splitOn "\n")
+      for stamp in ← objectStamps ir do
+        unless before.contains stamp do
+          IO.FS.removeFile ((stamp.splitOn "\t").headD "")
+      IO.FS.removeFile kept
+  let cache ← instrumentedCache
+  if ← cache.isDir then IO.FS.removeDirAll cache
 
 /-- Set aside the compiled objects of the root package and, with `deps`, of
 every dependency, so Lake recompiles them through the wrapper (it does not
 notice a new `LEAN_CC`) and `restoreObjects` can put the normal build back
-without recompiling. Returns how many objects and packages. -/
+without recompiling. Without `deps`, a dependency's objects stay in place
+and are listed (`keptList`): Lake still compiles through the wrapper those it
+never built, and `restoreObjects` removes them. Returns how many objects and
+packages were set aside. -/
 def stashObjects (deps : Bool) : IO (Nat × Nat) := do
   restoreObjects
   let mut n := 0
   let mut pkgs := 0
-  for pkg in ← workspacePackages deps do
+  let stashed ← workspacePackages deps
+  for pkg in stashed do
     -- the stash marks the package even when empty: what is built in it now
     -- is instrumented and goes afterwards
     IO.FS.createDirAll (stashDir pkg)
     let moved ← moveObjects (pkg / ".lake" / "build" / "ir") (stashDir pkg)
     n := n + moved
     if moved > 0 then pkgs := pkgs + 1
+  for pkg in ← workspacePackages do
+    if stashed.contains pkg then continue
+    IO.FS.createDirAll (keptList pkg).parent.get!
+    IO.FS.writeFile (keptList pkg) ("\n".intercalate (← objectStamps (pkg / ".lake" / "build" / "ir")).toList)
   return (n, pkgs)
+
+/-- The text every object compiled by leanprof's compiler wrapper carries
+(`c/instrumented.h`). -/
+def instrumentedMarker : String := "leanprof: instrumented object"
+
+/-- The compiled objects under `dir` that leanprof's wrapper compiled: they
+carry its marker, or, in a project that does not depend on leanprof (`plain`),
+any reference to leanprof's runtime (objects of leanprof before the marker
+existed). Found with `grep`, which reads gigabytes of objects in seconds. -/
+def instrumentedObjects (dir : FilePath) (plain : Bool) : IO (Array FilePath) := do
+  unless ← dir.isDir do return #[]
+  let pats := #["-e", instrumentedMarker] ++ (if plain then #["-e", "leanprof_"] else #[])
+  let args := #["-rlF", "--include=*.c.o", "--include=*.c.o.export", "--include=*.c.o.noexport"] ++ pats ++ #[dir.toString]
+  let out ← IO.Process.output { cmd := "grep", args, stdin := .null }
+  -- 1: nothing found
+  if out.exitCode > 1 then throw <| IO.userError s!"grep failed on {dir}: {out.stderr}"
+  return (out.stdout.splitOn "\n").toArray.filter (!·.isEmpty) |>.map (⟨·⟩)
+
+/-- Remove the instrumented objects left in the build of every package of the
+workspace (a run of an older leanprof, a build with `LEAN_CC` set to the
+wrapper by hand, or objects Lake took from its artifact cache), with Lake's
+records of them, so that the next `lake build` compiles normal ones. Returns
+(package, objects removed) for each package that had some. -/
+def removeInstrumentedObjects (plain : Bool) : IO (Array (FilePath × Nat)) := do
+  let mut out := #[]
+  for pkg in ← workspacePackages do
+    let objs ← instrumentedObjects (pkg / ".lake" / "build" / "ir") plain
+    if objs.isEmpty then continue
+    for o in objs do
+      for f in [o, o.addExtension "trace", o.addExtension "hash"] do
+        if ← f.pathExists then IO.FS.removeFile f
+    out := out.push (pkg, objs.size)
+  return out
 /-- The environment `lake exe` runs a program with (`lake env` in `dir`): the
 workspace's `LEAN_PATH`, `LEAN_SYSROOT`, library paths and so on. Programs
 that load Lean modules at run time (`importModules`, `supportInterpreter`)
@@ -826,7 +904,9 @@ def buildWithShims (exe : String) (auto : Option String) (allocs : Bool := false
         -- the build may run instrumented code (precompiled modules are loaded
         -- into `lean`): no reports from it, and none over the program's
         ("LEANPROF_QUIET", some "1"), ("LEANPROF_JSON", none), ("LEANPROF_TRACE", none),
-        ("LEANPROF_STAT", none)] ++ runtimeEnv ++ extraEnv
+        ("LEANPROF_STAT", none),
+        -- a cache of its own, emptied by `stashObjects` and removed by `restoreObjects`
+        ("LAKE_CACHE_DIR", some (← instrumentedCache).toString)] ++ runtimeEnv ++ extraEnv
       checkInterrupted
       spawnWait "lake" #["build", exe] buildEnv
     catch e => undo; throw e
@@ -2765,27 +2845,39 @@ def doctor (argv : List String) : IO UInt32 := do
       | .nothing => ("nothing (no lean_exe or lean_lib in the lakefile)", Json.mkObj [("kind", Json.str "nothing")])
     workload := w
     discard <| report "workload" true s!"`leanprof` with no arguments profiles {what}" ""
+  let dep ← (pure (← ((".lake" : FilePath) / "packages" / "leanprof").pathExists) <||>
+    (do return (← IO.FS.realPath (← packageRoot)) == (← IO.FS.realPath (← IO.currentDir))))
   -- an instrumented build left by an interrupted (or `--keep`) run: put the normal one back
   let mut restored := false
+  let mut removed : Array (FilePath × Nat) := #[]
   if isProject then
-    let stashed ← (← workspacePackages).filterM fun p => (stashDir p).isDir
+    let pkgs ← workspacePackages
+    let stashed ← pkgs.filterM fun p => return (← (stashDir p).isDir) || (← (keptList p).pathExists)
     let saved ← if ← savedDir.isDir then
         pure ((← savedDir.readDir).filterMap fun e =>
           if e.fileName.endsWith ".trace" || e.fileName.endsWith ".hash" || e.fileName.endsWith ".rsp" then none
           else some e.fileName)
       else pure #[]
-    if stashed.isEmpty && saved.isEmpty then
-      discard <| report "normal_build" true "no instrumented build left in .lake/build" ""
-    else
+    unless stashed.isEmpty && saved.isEmpty do
       restoreObjects
       for exe in saved do restoreExe exe (removeUnsaved := false)
       restored := true
-      discard <| report "normal_build" true (s!"an interrupted or --keep run had left instrumented objects in {stashed.size} " ++
-        s!"package(s){if saved.isEmpty then "" else s!" and {", ".intercalate saved.toList}"}: the normal build is back") ""
-  let dep ← (pure (← ((".lake" : FilePath) / "packages" / "leanprof").pathExists) <||>
-    (do return (← IO.FS.realPath (← packageRoot)) == (← IO.FS.realPath (← IO.currentDir))))
-  discard <| report "depends_on_leanprof" true (if dep then "project depends on leanprof (profile!, #leanprof, test assertions available)"
-    else "project does not depend on leanprof (run/sample/elab still work; add it for profile! and #leanprof)") ""
+    -- then every package's build, dependencies included: instrumented objects no run set
+    -- aside (an older leanprof, a build with LEAN_CC set to the wrapper, Lake's artifact
+    -- cache) would link leanprof's runtime into the next plain build, or fail to link
+    removed ← removeInstrumentedObjects (plain := !dep)
+    let others := removed.foldl (fun (n : Nat) (_, k) => n + k) 0
+    let where_ := ", ".intercalate (removed.toList.map fun (p, k) => s!"{k} in {if p.toString == "." then "the root package" else p.toString}")
+    let msg : String :=
+      if !restored && removed.isEmpty then
+        s!"no instrumented build left in the builds of {pkgs.size} package{if pkgs.size == 1 then "" else "s"} (dependencies included)"
+      else
+        (if restored then s!"an interrupted or --keep run had left instrumented objects in {stashed.size} " ++
+          s!"package(s){if saved.isEmpty then "" else s!" and {", ".intercalate saved.toList}"}: the normal build is back" else ("" : String)) ++
+        (if restored && others > 0 then "; " else "") ++
+        (if others > 0 then s!"removed {others} instrumented object(s) no run had set aside ({where_}): " ++
+          "the next `lake build` compiles them normally" else "")
+    discard <| report "normal_build" true msg ""
   -- leanprof's own files
   let root ← packageRoot
   let filesOk ← report "leanprof_files" (← (root / "scripts" / "leanprof-cc").pathExists) s!"leanprof files at {root}"
@@ -2878,7 +2970,9 @@ def doctor (argv : List String) : IO UInt32 := do
         ("executables", toJson t.exes), ("libraries", toJson t.libs),
         ("test_driver", match t.testDriver with | some d => Json.str d | none => Json.null),
         ("default_workload", workload), ("depends_on_leanprof", Json.bool dep),
-        ("restored_instrumented_build", Json.bool restored)]),
+        ("restored_instrumented_build", Json.bool restored),
+        ("removed_instrumented_objects", Json.arr (removed.map fun (p, k) =>
+          Json.mkObj [("package", Json.str p.toString), ("objects", toJson k)]))]),
       ("tools", Json.mkObj [("cc", Json.bool ccOk), ("clang_auto", Json.bool clangOk), ("samply", samplyJson),
         ("perf", perfJson), ("objcopy", match objcopy with | some o => Json.str o | none => Json.null)]),
       ("self_check", selfCheck),

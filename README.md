@@ -626,9 +626,9 @@ dedicated host and are not re-run by the scripts.
   theorems mention, is INCONCLUSIVE and needs a human review.
 - **Interrupted runs.** INT, TERM and HUP put the normal build back.
   After `kill -9`, Lake's records of the instrumented objects are already
-  gone, so the next `lake build` recompiles them normally; with `--no-deps`,
-  a dependency compiled for the first time during the run stays
-  instrumented until rebuilt.
+  gone, so the next `lake build` recompiles them normally (the next
+  `leanprof run` or `leanprof doctor` puts the set-aside ones back without
+  compiling).
 - **`elab` without the driver** (`--no-driver`, or when the driver fails to
   build) prints trace descriptions on one line, so steps cut to
   `term do [...]` are not counted as repeated work, and term ranges are

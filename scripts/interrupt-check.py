@@ -17,13 +17,16 @@ program that waits), `leanprof run` is stopped while the program runs:
 - by a failure while preparing the instrumented build (compiling leanprof's
   runtime): the executable and objects are as they were.
 
-And in a fresh project whose git dependency Lake has not downloaded yet,
-`leanprof run` leaves no instrumented object in that dependency.
+And in a project with a git dependency, `leanprof run` leaves no
+instrumented object in that dependency: when Lake first downloads it during
+the run, with `--no-deps` when it was never built, and with Lake's artifact
+cache on; `leanprof doctor` removes instrumented objects that no run set
+aside, from the dependency's build too.
 
 "Normal" is checked by running the program with LEANPROF_JSON set: an
 instrumented build writes a report, a normal one does not.
 """
-import os, shutil, signal, subprocess, sys, tempfile, time
+import json, os, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LP = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, ".lake", "build", "bin", "leanprof")
@@ -130,12 +133,58 @@ finally:
 
 # A dependency Lake first downloads during `leanprof run` (a fresh clone of a
 # project) is set aside and put back like the others: no instrumented object
-# of it is left (they reference leanprof's shims).
+# of it is left (they reference leanprof's shims). The same with `--no-deps`
+# (the dependency is compiled through the wrapper all the same, never having
+# been built), and with Lake's artifact cache on (Lake keys a C object by
+# inputs that do not include LEAN_CC). And `leanprof doctor` finds
+# instrumented objects that no run set aside, in the dependency too.
+# `collect` copies `xs` at each push (`hist` still holds it): a run counts
+# copies in it only when the dependency's objects are instrumented
 DEP = '''def collect (n : Nat) : Array Nat := Id.run do
   let mut xs : Array Nat := #[]
-  for i in [0:n] do xs := xs.push i
-  return xs
+  let mut hist : Array (Array Nat) := #[]
+  for i in [0:n] do
+    hist := hist.push xs
+    xs := xs.push i
+  return xs.push hist.size
 '''
+
+
+def dep_copies(report):
+    """Copies the run counted in the dependency's `collect`."""
+    if not os.path.exists(report):
+        return 0
+    rows = json.load(open(report)).get("copies", [])
+    return sum(r.get("shared", 0) for r in rows if "collect" in r.get("function", ""))
+
+
+def instrumented_left(proj):
+    """Objects of the build (root and dependency) that reference leanprof's runtime."""
+    out = []
+    for ir in (os.path.join(proj, ".lake", "build", "ir"),
+               os.path.join(proj, ".lake", "packages", "dep", ".lake", "build", "ir")):
+        for d, _, fs in os.walk(ir):
+            for f in fs:
+                if (f.endswith(".c.o") or ".c.o." in f) and not f.endswith((".trace", ".hash")):
+                    o = os.path.join(d, f)
+                    if "leanprof_" in subprocess.run(["nm", "-u", o], capture_output=True, text=True).stdout:
+                        out.append(os.path.relpath(o, proj))
+    return out
+
+
+def plain_build_normal(proj, env):
+    """A plain `lake build` afterwards succeeds (instrumented objects left behind fail to link
+    without leanprof's runtime) and gives a program that writes no report."""
+    if subprocess.run(["lake", "build", "proj"], cwd=proj, stdout=subprocess.DEVNULL, env=env).returncode != 0:
+        return False
+    report = os.path.join(proj, "plain.json")
+    if os.path.exists(report):
+        os.remove(report)
+    subprocess.run([os.path.join(proj, ".lake", "build", "bin", "proj")], cwd=proj, check=True,
+                   env=dict(env, LEANPROF_JSON=report, LEANPROF_QUIET="1"), stdout=subprocess.DEVNULL)
+    return not os.path.exists(report)
+
+
 base = tempfile.mkdtemp(prefix="leanprof-freshdep-")
 try:
     dep = os.path.join(base, "dep")
@@ -157,17 +206,61 @@ try:
                 '[[lean_exe]]\nname = "proj"\nroot = "Main"\n')
     with open(os.path.join(proj, "Main.lean"), "w") as f:
         f.write('import Dep\ndef main : IO Unit := IO.println s!"{(collect 100).size}"\n')
-    p = subprocess.run([LP, "run", "proj"], cwd=proj, capture_output=True, text=True,
-                       env=dict(os.environ, LEANPROF_QUIET="1"))
-    ir = os.path.join(proj, ".lake", "packages", "dep", ".lake", "build", "ir")
-    objs = [os.path.join(d, f) for d, _, fs in os.walk(ir) for f in fs if f.endswith(".c.o") or ".c.o." in f
-            and not f.endswith((".trace", ".hash"))]
-    shims = [o for o in objs if "leanprof_" in subprocess.run(["nm", "-u", o], capture_output=True, text=True).stdout]
-    check("a dependency first downloaded during run: run works", p.returncode == 0 and "100" in p.stdout,
+    env = dict(os.environ, LEANPROF_QUIET="1")
+    p = subprocess.run([LP, "run", "proj"], cwd=proj, capture_output=True, text=True, env=env)
+    left = instrumented_left(proj)
+    check("a dependency first downloaded during run: run works", p.returncode == 0 and "101" in p.stdout,
           p.stderr[-800:])
     check("a dependency first downloaded during run: no instrumented object of it is left",
-          not shims and not os.path.exists(os.path.join(proj, ".lake", "packages", "dep", ".lake", "leanprof",
-                                                        "normal-objects")), shims)
+          not left and not os.path.exists(os.path.join(proj, ".lake", "packages", "dep", ".lake", "leanprof",
+                                                        "normal-objects")), left)
+
+    # --no-deps, with a dependency that was never built: Lake compiles it through the wrapper
+    def unbuilt():
+        for d in (os.path.join(proj, ".lake", "build"), os.path.join(proj, ".lake", "packages", "dep", ".lake")):
+            shutil.rmtree(d, ignore_errors=True)
+    unbuilt()
+    p = subprocess.run([LP, "run", "--no-deps", "proj"], cwd=proj, capture_output=True, text=True, env=env)
+    left = instrumented_left(proj)
+    check("--no-deps, a dependency never built: run works", p.returncode == 0 and "101" in p.stdout, p.stderr[-800:])
+    check("--no-deps, a dependency never built: no instrumented object of it is left", not left, left)
+    check("--no-deps, a dependency never built: a plain lake build afterwards is normal", plain_build_normal(proj, env))
+
+    # Lake's artifact cache, written by every build: the instrumented build must neither take
+    # normal objects from it nor leave instrumented ones in it
+    cache = os.path.join(base, "lake-cache")
+    cenv = dict(env, LAKE_ARTIFACT_CACHE="true", LAKE_CACHE_DIR=cache)
+    for fresh in (True, False):
+        what = "artifact cache, " + ("first build instrumented" if fresh else "normal build cached first")
+        unbuilt()
+        shutil.rmtree(cache, ignore_errors=True)
+        if not fresh:
+            subprocess.run(["lake", "build", "proj"], cwd=proj, check=True, stdout=subprocess.DEVNULL, env=cenv)
+        report = os.path.join(base, "cache-run.json")
+        p = subprocess.run([LP, "run", "--json", report, "proj"], cwd=proj, capture_output=True, text=True, env=cenv)
+        check(f"{what}: the dependency was compiled with the probes (its copies are counted)",
+          p.returncode == 0 and dep_copies(report) >= 99, p.stderr[-800:])
+        cached = subprocess.run(["grep", "-rlF", "leanprof_", cache], capture_output=True, text=True).stdout.split()
+        check(f"{what}: no instrumented object in Lake's cache", not cached, cached)
+        check(f"{what}: a plain lake build afterwards is normal", plain_build_normal(proj, cenv))
+        check(f"{what}: no instrumented object is left", not instrumented_left(proj), instrumented_left(proj))
+
+    # instrumented objects no run set aside (here: a --keep run whose stashes are gone, as an
+    # older leanprof left them): doctor scans every package's build, the dependency's too
+    p = subprocess.run([LP, "run", "--keep", "proj"], cwd=proj, capture_output=True, text=True, env=env)
+    for d in (os.path.join(proj, ".lake", "leanprof"), os.path.join(proj, ".lake", "packages", "dep", ".lake", "leanprof")):
+        shutil.rmtree(d, ignore_errors=True)
+    check("doctor: the test starts with instrumented objects in the dependency",
+          any("packages" in o for o in instrumented_left(proj)), instrumented_left(proj))
+    d = subprocess.run([LP, "doctor", "--json"], cwd=proj, capture_output=True, text=True)
+    removed = json.loads(d.stdout)["project"].get("removed_instrumented_objects", []) if d.stdout.strip() else []
+    check("doctor: instrumented objects of the root package and the dependency are removed",
+          sorted(r["package"] for r in removed) == [".", os.path.join(".lake", "packages", "dep")]
+          and not instrumented_left(proj), d.stdout[-1500:])
+    check("doctor: a plain lake build afterwards is normal", plain_build_normal(proj, env))
+    d = subprocess.run([LP, "doctor"], cwd=proj, capture_output=True, text=True)
+    check("doctor afterwards: nothing left in any package", "no instrumented build left in the builds of 2 packages" in d.stdout,
+          d.stdout[-1500:])
 finally:
     shutil.rmtree(base, ignore_errors=True)
 print("all interrupt checks passed" if failures == 0 else f"{failures} failed")

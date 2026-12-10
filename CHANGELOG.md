@@ -6,6 +6,27 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
 
 ## [Unreleased]
 
+### Fixes from profiling a large project (Lean 4.34.1, 335 files, one dependency)
+
+- `run`, `stat` and `measure` left a dependency's objects instrumented, and
+  the next plain `lake build` failed to link (`undefined symbol:
+  leanprof_dec_ref_cold`) (#3). Two causes: with `--no-deps`, a dependency
+  Lake compiled during the run (never built, or out of date) went through
+  the wrapper and was never removed; and Lake's artifact cache (read by
+  default since Lean 4.2x) keys C objects by inputs that do not include
+  `LEAN_CC`, so an instrumented build took normal objects from it (counting
+  nothing) or left instrumented ones in it for later plain builds. Each
+  dependency's objects are now listed before a `--no-deps` build and those
+  that changed are removed afterwards; the instrumented build has a Lake
+  cache of its own (`.lake/leanprof/lake-cache`), deleted with it; on an
+  error or a signal both are undone as before. Every object the wrapper
+  compiles now carries a marker (`c/instrumented.h`), and `leanprof doctor`
+  scans the build of every package, dependencies included, and removes
+  instrumented objects no run set aside (`removed_instrumented_objects` in
+  `doctor --json`); it checked only the root package's stash before.
+  `scripts/interrupt-check.py` covers `--no-deps`, the artifact cache and
+  `doctor` on a project with a git dependency.
+
 ### `elab --why`: unfold your own wrapper first
 
 - A new finding, `wrapper`: when a declaration names a definition of the
