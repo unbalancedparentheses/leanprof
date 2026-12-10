@@ -112,9 +112,12 @@ jobs:
           grep -q '"function":"Array.append","symbol":"[^"]*","scope":"appendShared","where":"[^"]*/src/lean/Init/Data/Array/Basic.lean:[0-9]*","kind":"Array","copies":500,' core.json
           # references renamed, nothing defined under the shims' names, the runtime untouched
           lib=$(ls -d .lake/leanprof/core/*/ | head -1)
-          nm "$lib/libInit.a" | grep -Eq ' U _?leanprof_array_push$'
-          if nm "$lib/libInit.a" | grep -Eq ' U _?lean_array_push$'; then exit 1; fi
-          if nm "$lib/libInit.a" "$lib/libLean.a" | grep -Eq ' [TDS] _?leanprof_'; then exit 1; fi
+          # nm's whole output first: `nm | grep -q` under pipefail fails when
+          # grep stops at the first match and nm is killed writing (SIGPIPE)
+          init=$(nm "$lib/libInit.a"); both=$(nm "$lib/libInit.a" "$lib/libLean.a")
+          grep -Eq ' U _?leanprof_array_push$' <<<"$init"
+          if grep -Eq ' U _?lean_array_push$' <<<"$init"; then exit 1; fi
+          if grep -Eq ' [TDS] _?leanprof_' <<<"$both"; then exit 1; fi
           test ! -e "$lib/libleanrt.a"
           # measure --core: the copies inside libInit count, and judge will not
           # compare a --core summary with a plain one
@@ -463,7 +466,7 @@ jobs:
       - name: Build tests and examples
         run: |
           lake build tests copybug tasks taskchains server corecopies stress
-          if [ "$SAN" != none ]; then nm .lake/build/bin/copybug | grep -Eq '__(asan|tsan)_'; fi
+          if [ "$SAN" != none ]; then grep -Eq '__(asan|tsan)_' <<<"$(nm .lake/build/bin/copybug)"; fi
       - name: Tests
         run: .lake/build/bin/tests
       - name: Examples

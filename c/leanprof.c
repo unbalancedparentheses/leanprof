@@ -1840,12 +1840,17 @@ LEAN_EXPORT lean_obj_res leanprof_string_mk(lean_obj_arg cs) {
     return r;
 }
 
+/* `String.toList` through the runtime until Lean 4.36, which writes it in Lean
+ * (its lean.h still declares lean_string_data, but no library defines it, and
+ * compiled code no longer calls it) */
+#if LEAN_VERSION_MAJOR == 4 && LEAN_VERSION_MINOR < 36
 LEAN_EXPORT lean_obj_res leanprof_string_data(lean_obj_arg s) {
     if (LEAN_UNLIKELY(LP_RET_TRACKING()) && lean_internal_get_rc(s) == 1) lpf_ret_free(s);
     lean_object *r = lean_string_data(s);
     if (LEAN_UNLIKELY(LP_RET_TRACKING())) lpf_ret_fresh_list(LP_PC, r);
     return r;
 }
+#endif
 
 LEAN_EXPORT lean_obj_res lean_st_mk_ref(lean_obj_arg);
 LEAN_EXPORT lean_obj_res leanprof_st_mk_ref(lean_obj_arg a) {
@@ -2312,8 +2317,9 @@ static void lpf_symbol_name(void *pc, char *out, size_t cap) {
 /* ---------- declaration positions ----------
  * Lake writes a `.ilean` file per module with each declaration's range:
  * `"decls":{"Name":[l0,c0,l1,c1,selL0,selC0,selL1,selC1],...}` (0-based).
- * At report time we read the ones under LEANPROF_ILEAN_DIR (default: this
- * package's `.lake/build/lib/lean` and each dependency's) to give copy sites a
+ * At report time we read the ones under LEANPROF_ILEAN_DIR, else those
+ * LEANPROF_ILEAN_DIRS lists (leanprof's build of each package), else this
+ * package's `.lake/build/lib/lean` and each dependency's, to give copy sites a
  * file:line.
  */
 
@@ -2605,8 +2611,24 @@ static const char *lpf_where(const char *fn, char *out, size_t cap) {
     if (!lpf_indexed) {
         lpf_indexed = 1;
         const char *dir = getenv("LEANPROF_ILEAN_DIR");
+        const char *dirs = getenv("LEANPROF_ILEAN_DIRS");
         if (dir && dir[0]) {
             lpf_index_dir(dir, "", NULL, 0);
+        } else if (dirs && dirs[0]) {
+            /* what leanprof built the program with: one line per package,
+             * `LIBDIR\tSOURCE-PREFIX\tPACKAGE` (the prefix relative to the
+             * project, or absolute) */
+            char *copy = strdup(dirs), *save = NULL;
+            for (char *line = copy ? strtok_r(copy, "\n", &save) : NULL; line != NULL;
+                 line = strtok_r(NULL, "\n", &save)) {
+                char *src = strchr(line, '\t');
+                char *pkg = src ? strchr(src + 1, '\t') : NULL;
+                if (pkg == NULL) continue;
+                *src++ = 0;
+                *pkg++ = 0;
+                lpf_index_dir(line, src, pkg, 0);
+            }
+            free(copy);
         } else {
             /* this package, then each dependency Lake checked out */
             pthread_once(&lpf_pkgs_once, lpf_load_pkgs); /* finds the root package */

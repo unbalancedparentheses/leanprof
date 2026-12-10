@@ -20,68 +20,72 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
 
 - `run`, `stat` and `measure` left a dependency's objects instrumented, and
   the next plain `lake build` failed to link (`undefined symbol:
-  leanprof_dec_ref_cold`) (#3). Two causes: with `--no-deps`, a dependency
-  Lake compiled during the run (never built, or out of date) went through
-  the wrapper and was never removed; and Lake's artifact cache (read by
-  default since Lean 4.2x) keys C objects by inputs that do not include
-  `LEAN_CC`, so an instrumented build took normal objects from it (counting
-  nothing) or left instrumented ones in it for later plain builds. Each
-  dependency's objects are now listed before a `--no-deps` build and those
-  that changed are removed afterwards; the instrumented build has a Lake
-  cache of its own (`.lake/leanprof/lake-cache`), deleted with it; on an
-  error or a signal both are undone as before. Every object the wrapper
-  compiles now carries a marker (`c/instrumented.h`), and `leanprof doctor`
-  scans the build of every package, dependencies included, and removes
-  instrumented objects no run set aside (`removed_instrumented_objects` in
-  `doctor --json`, each with its `build_dir`); it checked only the root
-  package's stash before. Every package is known before anything is built,
-  with or without `--no-deps`: the workspace is loaded first, so a fresh
-  clone (no manifest yet) has its dependencies downloaded and listed before
-  the build, not during it. And each package builds where Lake says it does,
-  not in an assumed `.lake/build`: the objects set aside, the objects
-  listed, `doctor`'s scan and the executable run are those of the
-  configured directories. Each package's `buildDir` comes from the
-  project's Lake itself: `leanprof-lake-builds` (LeanprofLakeHelper.lean),
+  leanprof_dec_ref_cold`) (#3). An instrumented build happened in the
+  project's own build directories: each package's normal objects were set
+  aside, Lake compiled instrumented ones in their place, and the normal ones
+  were put back afterwards. Four rounds of review each found another way
+  for that to lose or leave objects (a `--no-deps` dependency compiled
+  during the run, Lake's artifact cache, a dependency on another
+  filesystem, a build directory inside the root's or shared with it, an
+  error after the build outside the rollback, a restore interrupted and
+  retried). The class is gone: leanprof now never moves, deletes or writes
+  anything in a project's build directories, the dependencies' included.
+  The instrumented build happens in leanprof's own tree,
+  `.lake/leanprof/build`: `leanprof-lake-builds` (LeanprofLakeHelper.lean),
   built with the project's Lean the first time it is needed (about a
   second, kept in `~/.cache/leanprof/lake-builds`), loads the workspace with
-  that Lean's Lake and prints each package's `buildDir`, `irDir` and
-  `binDir`. No directory `lake env` prints names a `buildDir`: with
-  `leanLibDir = "artifacts/lib"` and `binDir = "artifacts/bin"`, their
-  common parent was deeper than it and the instrumented `bld/ir` objects
-  stayed. A package whose objects are outside its `buildDir` (`irDir`) is
-  refused rather than half set aside. What a run set aside is recorded in
-  `.lake/leanprof/builds/` with the directory it came from, so it is put
-  back without asking Lake again; stashes left by v0.1.0 in
-  `.lake/leanprof/normal-objects` of each package are still put back.
-  Setting aside is a transaction: a stash is `incomplete` until every
-  object is in it, an object crosses filesystems (a dependency on another
-  disk than the project: EXDEV) as a copy compared byte for byte before the
-  original goes, and an incomplete stash puts back what it holds and
-  deletes nothing; putting back a complete one removes the instrumented
-  objects once (`cleared`), so an interrupted restore never deletes normal
-  objects already back. Before, a failed move left an empty stash that the
-  rollback took for complete, deleting the dependency's normal objects.
-  And the stash was never put back at all (a scan's default `skip` matched
-  every absolute path): the normal objects were deleted and Lake compiled
-  them again; they now come back byte for byte, as documented.
-  `scripts/interrupt-check.py` covers a fresh clone with and without
-  `--no-deps` (also when the link fails), `--no-deps` with a dependency
-  never built, the artifact cache and `doctor` on a project with a git
-  dependency, with Lake's default build directories, with `buildDir`
-  configured in both packages, and with the root's `leanLibDir` and
-  `binDir` deeper than its `buildDir`; and a prebuilt path dependency on
-  another filesystem (/dev/shm) than the project, put back byte for byte,
-  and with `cp` failing on its second object.
-  A dependency whose build directory is inside the root's (`buildDir =
-  "bld"`, a path dependency at `bld/dep`) lost its prebuilt objects with
-  `--no-deps`: the root's stash took them before the dependency's objects
-  were listed, and the clean-up then deleted them as new. Every package is
-  now recorded, and every kept package's objects listed, before anything is
-  set aside; and every scan of a build directory (setting aside, listing,
-  putting back, forgetting Lake's records, `doctor`) leaves alone the build
-  directories of the other packages inside it, so each package's objects are
-  handled by its own scan only. `scripts/interrupt-check.py` covers it with
-  `--no-deps` (also when the link fails) and without.
+  that Lean's Lake, replaces every package's `buildDir` with a directory of
+  that tree, refuses to build if any directory Lake would write to is
+  outside it, and builds the executable as `lake exe` does; the program
+  runs from there, with the environment `lake exe` gives it. Each of those
+  directories starts as a copy of the package's build without its objects,
+  libraries and executables (clones on copy-on-write filesystems), so
+  nothing is elaborated again; the tree stays between runs, recopying only
+  what changed and recompiling only changed objects unless the flags or
+  leanprof's wrapper changed. With `--no-deps`, a dependency's normal
+  objects are copied too and the wrapper compiles what Lake must still
+  compile for it as Lake would (`LEANPROF_ROOT_ONLY`): a dependency is no
+  longer instrumented at all. `--auto` tells the root package by its build
+  directory in that tree (`LEANPROF_ROOT_BUILD`). The instrumented build
+  has a Lake cache of its own (`.lake/leanprof/build/lake-cache`): Lake keys
+  a C object by inputs that do not include `LEAN_CC`. `--keep` is accepted
+  and changes nothing (the instrumented executable always stays). The
+  program reads its functions' positions from the `.ilean` files of that
+  tree, which the helper names with each package's sources
+  (`LEANPROF_ILEAN_DIRS`): the project's own build may have none.
+  `explain` reads the C of that tree first (then the project's
+  `.lake/build/ir`), the code that ran: its evidence lines name it. Every
+  object the wrapper compiles carries a marker (`c/instrumented.h`), and
+  `leanprof doctor` scans the build of every package, dependencies included,
+  where Lake says it is, and removes instrumented objects
+  (`removed_instrumented_objects` in `doctor --json`, each with its
+  `build_dir`), and says how large leanprof's tree is. What leanprof 0.1.0
+  and the development versions before this left aside
+  (`.lake/leanprof/normal-objects`, `.lake/leanprof/builds/`,
+  `.lake/leanprof/saved`) is left alone by `run`, which says so, and put
+  back by `doctor`: each object back to its place, replacing the
+  instrumented one there, removing nothing else (so a retried restore, or
+  two records of one build directory, lose nothing).
+  `scripts/interrupt-check.py` (CI) checks every file of the project's
+  builds by hash before and after, with the builds read-only during the
+  runs: a run that works, whose program fails or whose link fails, SIGTERM,
+  SIGHUP, SIGINT (`run`, `measure`, `measure-pair`) and SIGKILL, a failed
+  runtime compile, a fresh clone with and without `--no-deps`, a dependency
+  never built, Lake's artifact cache written first by either build, `doctor`
+  on instrumented objects in both packages, with Lake's default build
+  directories, with `buildDir` configured in both packages, and with the
+  root's `leanLibDir` and `binDir` deeper than its `buildDir`; a dependency
+  building inside the root's build directory and one sharing it (`--no-deps`,
+  every package, a failing link); a dependency on another filesystem, also
+  when copying it fails partway; and `doctor` on what 0.1.0 left, on two
+  records of one shared build directory, and on a restore that fails after
+  one package and is retried. A fresh clone's run checks that a
+  dependency's copy sites have its source positions.
+- Programs built with Lean 4.36 failed to link with leanprof's runtime
+  (`undefined symbol: lean_string_data`): Lean 4.36 implements
+  `String.toList` in Lean and no longer defines that function, though its
+  `lean.h` still declares it. The runtime's wrapper for it is compiled only
+  for earlier versions.
 - `explain --static` counted the copies of a function once per caller (#9):
   `readPinned` and `checkStep` each "confirmed" the 117 copies (403.8 MiB)
   that the run counted in `Sha256.pad`, which both call. A flag found
@@ -147,9 +151,14 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   before, so its effects (a file written) happened twice. And the options
   are read before the file is elaborated, so a file that turns the counters
   off is elaborated once, without them, not once with and again without;
-  when they cannot all be read (no driver for that Lean, a command that
-  does not parse without elaborating the file), the file's counts and
-  times are said to be missing, with why. Under `#guard_msgs`, a `set_option
+  when they cannot all be read (no driver for that Lean, or a command that
+  does not parse without elaborating the file and names one of the
+  options the profile sets, on one of its lines), the file's counts and
+  times are said to be missing, with why. A command that does not parse
+  there (notation an imported command declares when it runs) but names
+  none of those options cannot set them, as no `set_option` can without
+  naming its option: the file keeps its counts and times (the driver
+  prints, for each such command, the registered options its lines name). Under `#guard_msgs`, a `set_option
   ... in` (`maxHeartbeats`) turned the counters back on for the guarded
   command, the guard failed and the whole file lost its counts: the
   commands `#guard_msgs` checks keep them off.

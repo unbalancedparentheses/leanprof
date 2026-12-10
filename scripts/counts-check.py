@@ -37,6 +37,12 @@ file, then notation the file declares and opens, then `set_option diagnostics
 false`: with `--no-driver` the option is found, and the command runs exactly
 once (reading the options parses commands, it does not run them).
 
+And `Proj/V.lean` and `Proj/X.lean`: notation an imported command declares when
+it runs, which the options are read without running: a command using it does not
+parse there. With `--no-driver`, V (whose unparsed command names no option)
+keeps its counts and times; X (whose unparsed command is `set_option
+diagnostics false in` ...) has none, and the reason names its line.
+
 Checks: W and A have their counts, with the driver and (W) with `lean`; N has
 none, and the text, stderr and the JSON (`counts_missing`, per file and
 grouped) say why; `--compact --counts` says it records none; S and C as above. CI runs it; run it
@@ -70,7 +76,7 @@ package proj where
   leanOptions := #[⟨`warningAsError, true⟩]
 @[default_target] lean_lib Proj
 """,
-    "Proj.lean": "import Proj.A\nimport Proj.W\nimport Proj.N\nimport Proj.S\nimport Proj.C\nimport Proj.M\nimport Proj.G\nimport Proj.U\n",
+    "Proj.lean": "import Proj.A\nimport Proj.W\nimport Proj.N\nimport Proj.S\nimport Proj.C\nimport Proj.M\nimport Proj.G\nimport Proj.U\nimport Proj.V\nimport Proj.X\n",
     "Proj/Effect.lean": """import Lean
 open Lean Elab Command
 /-- Appends `x` to the file `LEANPROF_EFFECT` names: an effect outside Lean. -/
@@ -80,6 +86,22 @@ elab "append_x" : command => do
 namespace Eff
 scoped notation "⟪" a "⟫" => a + 1
 end Eff
+/-- Declares notation when it runs: a file using it does not parse without running it. -/
+elab "add_demo_notation" : command => do
+  elabCommand (← `(notation "%%demo" => (42 : Nat)))
+elab "add_other_notation" : command => do
+  elabCommand (← `(notation "%%other" => (43 : Nat)))
+""",
+    "Proj/V.lean": """import Proj.Effect
+add_demo_notation
+def v : Nat := %%demo
+theorem v_pos : v > 0 := by decide
+""",
+    "Proj/X.lean": """import Proj.Effect
+add_other_notation
+set_option diagnostics false in
+def x : Nat := %%other
+theorem x_pos : x > 0 := by decide
 """,
     "Proj/U.lean": """import Proj.Effect
 append_x
@@ -246,6 +268,22 @@ try:
         else:
             check("driver: the file keeps its counts", f.get("counts") is True and f.get("errors") == 0,
                   (f, p.stderr[-1500:]))
+
+    # syntax an imported command declares when it runs (review 4): reading the options
+    # without running it, the commands using it do not parse. One that names none of the
+    # options the profile sets cannot set them: the file keeps its counts and its times.
+    # One that names `diagnostics` might: no counts, and why (its line)
+    p = subprocess.run([LP, "elab", "--no-driver", "--counts", "--out", "elab.json", "Proj/V.lean", "Proj/X.lean"],
+                       cwd=d, capture_output=True, text=True)
+    j = json.load(open(os.path.join(d, "elab.json"))) if os.path.exists(os.path.join(d, "elab.json")) else {}
+    v, x = files(j).get("Proj/V.lean", {}), files(j).get("Proj/X.lean", {})
+    check("lean: a command that does not parse without running an imported one, naming no option the profile sets: "
+          "the file keeps its counts and its times",
+          v.get("errors") == 0 and v.get("counts") is True and v.get("counts_missing") == ""
+          and not any("Proj/V.lean" in t.get("files", []) for t in j.get("times_missing", [])), (v, p.stderr[-1500:]))
+    reason = x.get("counts_missing", "")
+    check("lean: ... one naming `diagnostics`: no counts, and why (its line)",
+          x.get("counts") is False and "line 3, naming `diagnostics`" in reason, (x, p.stderr[-1500:]))
 
     p, j = elab(d, "--counts", "Proj/G.lean")
     f = files(j).get("Proj/G.lean", {})

@@ -149,8 +149,9 @@ leanprof elab Main.lean Foo.lean   # compile time per declaration
 
 The project does not need to depend on leanprof: `run` compiles leanprof's
 runtime for the project's own Lean version (4.27 and later) and links it in,
-and removes the instrumented objects afterwards so your normal builds stay
-clean.
+and builds the instrumented program in a tree of its own,
+`.lake/leanprof/build`, from a copy of the project's build: your builds are
+only read, never changed ([how it works](how-it-works.md#dependencies-are-rebuilt-in-leanprofs-own-build-tree)).
 
 Each command prints its report and saves it under `.lake/leanprof/`.
 

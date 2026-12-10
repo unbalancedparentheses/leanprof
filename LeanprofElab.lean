@@ -1156,7 +1156,9 @@ own parser, by the driver (`--set-options`: the file's imports and setup loaded,
 parsed as `lean` parses them, a value on another line, notation; none of them run but those
 that decide how the rest parses, so read before the file is elaborated). An error says why they
 could not all be read: no driver for this Lean, or a command that did not parse without
-elaborating the file. A `set_option` a macro writes is not seen. When the driver elaborates,
+elaborating the file (syntax an imported command declares) and names one of the options: one
+that names none of them cannot set them, as no `set_option` can without naming its option. A
+`set_option` a macro writes is not seen. When the driver elaborates,
 it keeps the options whatever the file sets, and reports a change made otherwise
 (`leanprof-overridden`). -/
 def fileOverrides (le : LeanEnv) (o : Opts) (file : String) (setupArgs : Array String) :
@@ -1173,16 +1175,26 @@ def fileOverrides (le : LeanEnv) (o : Opts) (file : String) (setupArgs : Array S
     return .error s!"leanprof-elab-driver --set-options failed (exit code {out.exitCode}): {err}"
   let mut over := #[]
   let mut unparsed : Option Nat := none
+  -- the commands that did not parse, each with the options its lines name
+  let mut skipped : Array (Nat × Array String) := #[]
   for line in out.stdout.splitOn "\n" do
     let some j := (Json.parse line).toOption | continue
     if let some n := (j.getObjValAs? Nat "unparsed").toOption then unparsed := some n
+    if let some l := (j.getObjValAs? Nat "unparsed_line").toOption then
+      skipped := skipped.push (l, (j.getObjValAs? (Array String) "options").toOption.getD #[])
     let name := str j "name"
     if forced.contains name && overridesForced name (str j "value") then
       over := over.push (name, ((j.getObjValAs? Nat "line").toOption.getD 0))
   match unparsed with
   | none => return .error "leanprof-elab-driver --set-options did not finish"
-  | some 0 => return .ok over
-  | some n => return .error s!"{n} of its commands did not parse without elaborating the file"
+  | some n =>
+    if n != skipped.size then
+      return .error s!"{n} of its commands did not parse without elaborating the file"
+    let naming := skipped.filter fun (_, names) => names.any forced.contains
+    if naming.isEmpty then return .ok over
+    let what := ", ".intercalate (naming.toList.map fun (l, names) =>
+      s!"line {l}, naming {", ".intercalate ((names.filter forced.contains).toList.map (s!"`{·}`"))}")
+    return .error s!"{naming.size} of its commands did not parse without elaborating the file, and name options the profile sets ({what})"
 
 /-- Why a file's options were not the profile's: `over` (option, line) as the driver
 (`exact`) or the source (`sourceOverrides`) reported them. -/

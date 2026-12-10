@@ -320,6 +320,6 @@ leanprof package in `.lake/build`, with the normal ones still in
 `.lake/leanprof/normal-objects`; `lake build` did not rebuild them, and the
 leanprof command itself then printed a runtime report on stderr at exit.
 Removing `.lake/build` and `.lake/leanprof` fixed it. This is fixed since:
-INT, TERM and HUP put the normal build back, after `kill -9` the next
-`lake build` recompiles the instrumented objects, and `leanprof doctor`
-restores a stashed build ([CHANGELOG](../CHANGELOG.md)).
+leanprof builds in a tree of its own and never changes the project's build,
+and `leanprof doctor` restores what an older version left aside
+([CHANGELOG](../CHANGELOG.md)).

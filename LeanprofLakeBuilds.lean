@@ -2,14 +2,16 @@ import Lean.Data.Json
 import LeanprofElabRange
 
 /-!
-# Where each package of a workspace builds, as Lake says
+# Where each package of a workspace builds, as Lake says; and instrumented builds elsewhere
 
 A package's `buildDir` is configured, and so are the directories under it
-(`leanLibDir`, `binDir`, `irDir`, `nativeLibDir`): nothing `lake env` prints
-names it. `leanprof-lake-builds` (LeanprofLakeHelper.lean) loads the workspace
-with the project's Lake and prints each package's directories; leanprof builds
-it with the project's Lean, from the source compiled in here, the first time
-it is needed for that Lean (in about a second), and keeps it in `cacheDir`.
+(`leanLibDir`, `binDir`, `irDir`, ...): nothing `lake env` prints names it.
+`leanprof-lake-builds` (LeanprofLakeHelper.lean) loads the workspace with the
+project's Lake and prints each package's directories (`query`), or builds an
+executable with every package building in leanprof's own directories
+(`--build`, `parseBuilt`); leanprof builds it with the project's Lean, from the
+source compiled in here, the first time it is needed for that Lean (in about
+a second), and keeps it in `cacheDir`.
 -/
 
 open System Lean
@@ -44,7 +46,8 @@ def normalize (p : FilePath) : FilePath := Id.run do
 
 /-- The packages in what `leanprof-lake-builds` prints (one JSON object per
 line), root first. A package whose objects (`ir_dir`) are outside its
-`buildDir` is refused: leanprof sets aside and scans a package's `buildDir`. -/
+`buildDir` is refused: leanprof copies and scans a package's `buildDir`; so is
+one building in its own directory (whose copy would be the whole package). -/
 def parse (out : String) : Except String (Array PackageBuild) := do
   let mut pkgs : Array PackageBuild := #[]
   for line in out.splitOn "\n" do
@@ -58,9 +61,9 @@ def parse (out : String) : Except String (Array PackageBuild) := do
     let ir ← path "ir_dir"
     let pkg ← path "dir"
     unless ir == dir || ir.toString.startsWith (dir.toString ++ "/") do
-      throw s!"the package in {pkg} compiles its objects in {ir}, outside its build directory {dir}: leanprof cannot set them aside"
+      throw s!"the package in {pkg} compiles its objects in {ir}, outside its build directory {dir}: leanprof copies and scans a package's build directory only"
     if dir == pkg || (dir.components.length ≤ 2) then
-      throw s!"the package in {pkg} builds in {dir}: leanprof does not set aside objects of a whole package directory"
+      throw s!"the package in {pkg} builds in {dir}: leanprof does not copy or scan a whole package directory"
     pkgs := pkgs.push { dir, bin := ← path "bin_dir", root := ← j.getObjValAs? Bool "root" }
   unless pkgs.any (·.root) do throw "leanprof-lake-builds names no root package"
   return pkgs.filter (·.root) ++ pkgs.filter (!·.root)
@@ -81,6 +84,33 @@ def findHelper (sysroot : FilePath) : IO FilePath := do
   | .error e =>
     throw <| IO.userError <| "leanprof asks the project's Lake where each package builds, with a program " ++
       s!"it builds for the project's Lean, and building it failed: {e}"
+
+/-- What `leanprof-lake-builds --build` built: the executable, and the
+environment `lake exe` would run it with (that of the workspace building in
+leanprof's directories). -/
+structure Built where
+  exe : FilePath
+  env : Array (String × Option String)
+  /-- Each package's `.ilean` directory (leanprof's), its sources' directory
+  (relative to the root package's when inside it, `""` for the root package's
+  own, else absolute, ending in `/`), and its name. -/
+  ileans : Array (FilePath × String × String) := #[]
+
+/-- `leanprof-lake-builds --build`'s output: one JSON object, on its last line. -/
+def parseBuilt (out : String) : Except String Built := do
+  let line := ((out.splitOn "\n").filter (!·.trimAscii.isEmpty)).getLastD ""
+  let j ← Json.parse line
+  let exe : String ← j.getObjValAs? String "exe"
+  let env ← (← j.getObjValAs? (Array Json) "env").mapM fun e => do
+    let k : String ← (← e.getArrVal? 0).getStr?
+    let v := ((e.getArrVal? 1).toOption.bind (·.getStr?.toOption))
+    pure (k, v)
+  let ileans ← (← j.getObjValAs? (Array Json) "ileans").mapM fun e => do
+    let lib : String ← e.getObjValAs? String "lib"
+    let src : String ← e.getObjValAs? String "src"
+    let pkg : String ← e.getObjValAs? String "package"
+    pure ((lib : FilePath), src, pkg)
+  return { exe, env, ileans }
 
 /-- Each package of the workspace in the current directory and where it builds,
 root first, as the project's Lake (Lean at `sysroot`) reports it. -/

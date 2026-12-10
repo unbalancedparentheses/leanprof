@@ -188,7 +188,10 @@ reference is not taken in the function at all. IR has no source positions, so
 the source lines are found by matching the declaration's text against what the
 IR shows (the receiver of `.push`, the container of `xs[i]!`, the field of
 `s.f ++`), and say so. The emitted C line is always given, so the claim can be
-checked. Copies made in precompiled library code have no C to read.
+checked: for a program `leanprof run` built, it is in leanprof's build tree
+(`.lake/leanprof/build/N/ir`), the C that was compiled into what ran; else in
+the project's `.lake/build/ir`. Copies made in precompiled library code have
+no C to read.
 
 ### Recording the second reference at run time: `--why`
 

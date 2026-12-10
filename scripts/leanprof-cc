@@ -26,6 +26,33 @@ if [ -z "$real" ]; then
   done
   IFS=$old_ifs
 fi
+# The object being compiled (`-o FILE`). `leanprof run` builds in a tree of its
+# own and names the root package's build directory there (LEANPROF_ROOT_BUILD);
+# with --no-deps (LEANPROF_ROOT_ONLY=1) every other package is compiled as Lake
+# compiles it, with nothing of leanprof's.
+obj=
+prev=
+for a in "$@"; do
+  [ "$prev" = -o ] && obj=$a
+  prev=$a
+done
+# Lake names it from each package's directory (`dep/../../leanprof/build/1/ir`):
+# compared once resolved, as LEANPROF_ROOT_BUILD is.
+in_root=
+if [ -n "${LEANPROF_ROOT_BUILD:-}" ] && [ -n "$obj" ]; then
+  objdir=$(cd "$(dirname "$obj")" 2>/dev/null && pwd -P)
+  case "$objdir/" in "$LEANPROF_ROOT_BUILD"/*) in_root=1 ;; esac
+fi
+if [ "${LEANPROF_ROOT_ONLY:-}" = 1 ] && [ -z "$in_root" ]; then
+  case " $* " in
+    *" -c "*)
+      if [ "$real" = leanc_bundled ]; then
+        unset LEAN_CC
+        real="$prefix/bin/leanc"
+      fi
+      exec "$real" "$@" ;;
+  esac
+fi
 set -- \
   -Dlean_copy_expand_array_nonlinear=leanprof_copy_expand_array_nonlinear \
   -Dlean_copy_expand_array=leanprof_copy_expand_array \
@@ -115,10 +142,14 @@ fi
 timed=
 case " $* " in
   *" -c "*)
-    case "${LEANPROF_AUTO:-}:$*" in
+    case "${LEANPROF_AUTO:-}:${LEANPROF_ROOT_BUILD:+set}:$in_root:$*" in
       all:*) timed=1 ;;
-      1:*/.lake/packages/*) ;;
-      1:*) timed=1 ;;
+      1:set:1:*) timed=1 ;;
+      1:set:*) ;;
+      # LEAN_CC set to this script by hand: the root package is what is not
+      # under Lake's packages directory
+      1:::*/.lake/packages/*) ;;
+      1:::*) timed=1 ;;
     esac ;;
 esac
 # Functions too small to time (straight-line code calling only O(1)

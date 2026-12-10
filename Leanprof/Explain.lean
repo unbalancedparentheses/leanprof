@@ -9,8 +9,10 @@ The copy report names the function that copied and why the value was not
 exclusive (`shared`, `multi-threaded`). This module finds *where the extra
 reference comes from*, statically, from the code the Lean compiler emitted.
 
-Lake keeps the C it compiles in `.lake/build/ir/**/*.c`. That C is Lean's IR
-after reference-count insertion, one statement per line, with the IR's
+Lake keeps the C it compiles in `.lake/build/ir/**/*.c` (for a program
+leanprof built, in leanprof's own tree, `.lake/leanprof/build/N/ir`:
+`irDirs`). That C is Lean's IR after reference-count insertion, one
+statement per line, with the IR's
 variable names (`v_acc_12_`, field projections named after the field). For a
 copy site the report gives the C symbol of the function that copied, so we can
 read that function's body and, for each operation that can copy (`Array.push`,
@@ -513,14 +515,26 @@ def analyzeFun (f : CFun) (kind : String) : Array Finding :=
 
 /-! ## Finding the emitted C -/
 
-/-- Directories with emitted C: this package's and each dependency's. -/
+/-- Directories with emitted C: first those of leanprof's own build tree
+(`.lake/leanprof/build/N/ir`, one per package build directory), where the
+profiled program was compiled, so its C is the code the report measured; then
+this package's and each dependency's own build, for a report of a program
+built elsewhere. -/
 def irDirs (root : FilePath := ".") : IO (Array FilePath) := do
-  let mut dirs := #[root / ".lake" / "build" / "ir"]
+  let mut dirs := #[]
+  let tree := root / ".lake" / "leanprof" / "build"
+  if ← tree.isDir then
+    let mut own : Array (Nat × FilePath) := #[]
+    for e in ← tree.readDir do
+      if let some n := e.fileName.toNat? then
+        if ← (e.path / "ir").isDir then own := own.push (n, e.path / "ir")
+    dirs := (own.qsort (·.1 < ·.1)).map (·.2)
+  dirs := dirs.push (root / ".lake" / "build" / "ir")
   let pkgs := root / ".lake" / "packages"
   if ← pkgs.isDir then
     for e in ← pkgs.readDir do
       dirs := dirs.push (e.path / ".lake" / "build" / "ir")
-  return dirs.filter fun _ => true
+  return dirs
 
 partial def cFiles (dir : FilePath) : IO (Array FilePath) := do
   unless ← dir.isDir do return #[]

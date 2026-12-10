@@ -12,7 +12,7 @@ Four things, from least to most effort:
 ## `leanprof stat`
 
 ```
-leanprof stat [--auto | --auto-all] [--no-allocs] [--no-frees] [--trace FILE] [--json FILE] [--keep] EXE [-- ARGS]
+leanprof stat [--auto | --auto-all] [--no-allocs] [--no-frees] [--trace FILE] [--json FILE] EXE [-- ARGS]
 ```
 
 builds `EXE` like `leanprof run` (copies, tasks and waits, plus allocations

@@ -753,7 +753,10 @@ an imported custom command among them, is only parsed, so that nothing the file 
 happens twice (here, and in the `lean` that profiles it). Linters do not run. Each
 `set_option` (command, `set_option ... in`, term, tactic) is printed as
 `{"name", "value", "line"}`, then `{"unparsed": N}`: commands that did not parse here
-(syntax a command that is not run here would have declared). -/
+(syntax a command that is not run here would have declared). Each of those is printed
+first as `{"unparsed_line": L, "options": [...]}`: the registered options its lines name
+(`optionsNamed`), so that one which names none of the options the profile needs can be
+told from a `set_option` of them. -/
 
 /-- The commands that decide how what follows parses (`parsingCommand`), which
 `--set-options` runs with Lean's own elaborators: the scope commands (`namespace`,
@@ -801,6 +804,19 @@ partial def setOptionsIn (stx : Syntax) : Array (String × String × String.Pos.
   else #[]
   stx.getArgs.foldl (fun out a => out ++ setOptionsIn a) here
 
+/-- The registered options (`decls`) that `text` names: its words, as Lean writes
+names (letters, digits, `_`, `'`, `.`), that are an option's name. -/
+def optionsNamed (decls : OptionDecls) (text : String) : Array String := Id.run do
+  let mut out : Array String := #[]
+  let mut word := ""
+  for c in text.toList ++ [' '] do
+    if c.isAlphanum || c == '_' || c == '\'' || c == '.' then
+      word := word.push c
+    else
+      if !word.isEmpty && decls.contains word.toName && !out.contains word then out := out.push word
+      word := ""
+  return out
+
 def setOptionsRun (a : Args) : IO UInt32 := do
   initSearchPath (← findSysroot)
   unsafe enableInitializersExecution
@@ -827,10 +843,19 @@ def setOptionsRun (a : Args) : IO UInt32 := do
   let mut st : Frontend.State :=
     { commandState := Command.mkState env msgs opts', parserState, cmdPos := parserState.pos }
   let mut unparsed := 0
+  let decls ← getOptionDecls
+  let lines := input.splitOn "\n"
   repeat
+    let first := (inputCtx.fileMap.toPosition st.parserState.pos).line
     let (done, st') ← (Frontend.processCommand { inputCtx }).run st
     for cmd in st'.commands do
-      if cmd.hasMissing then unparsed := unparsed + 1
+      if cmd.hasMissing then
+        unparsed := unparsed + 1
+        -- every line it spans, to where the parser went on: whatever it skipped too
+        let last := (inputCtx.fileMap.toPosition st'.parserState.pos).line
+        let text := "\n".intercalate ((lines.drop (first - 1)).take (last + 1 - first))
+        IO.println (Json.mkObj [("unparsed_line", toJson first),
+          ("options", toJson (optionsNamed decls text))]).compress
       for (name, value, pos) in setOptionsIn cmd do
         IO.println (Json.mkObj [("name", Json.str name), ("value", Json.str value),
           ("line", toJson (inputCtx.fileMap.toPosition pos).line)]).compress

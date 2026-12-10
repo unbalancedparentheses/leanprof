@@ -116,7 +116,7 @@
         },
         "restored_instrumented_build": {
           "type": "boolean",
-          "description": "an interrupted or --keep run had left instrumented objects; the normal build was put back"
+          "description": "an interrupted run of a leanprof before 0.2.0 (which built in the project's own build directories) had left normal objects or executables aside; they were put back"
         },
         "removed_instrumented_objects": {
           "type": "array",
@@ -137,7 +137,7 @@
               "objects"
             ]
           },
-          "description": "instrumented objects no run had set aside (an older leanprof, a build with LEAN_CC set to the wrapper, Lake's artifact cache), found in the build directory of each package, dependencies included, and removed with Lake's records of them, so that the next `lake build` compiles them normally"
+          "description": "instrumented objects in the project's builds (left by a leanprof before 0.2.0, a build with LEAN_CC set to the wrapper, Lake's artifact cache), found in the build directory of each package, dependencies included, and removed with Lake's records of them, so that the next `lake build` compiles them normally"
         }
       },
       "required": [

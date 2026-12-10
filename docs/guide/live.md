@@ -62,7 +62,7 @@ tasks
 
 ### Attaching to a running program
 
-Any program that links leanprof's runtime (built with `leanprof run --keep`,
+Any program that links leanprof's runtime (built by `leanprof run`, in `.lake/leanprof/build`,
 the `copyFlags` of the lakefile, or `LEAN_CC=scripts/leanprof-cc`) publishes
 snapshots when started with `LEANPROF_LIVE`:
 

@@ -50,7 +50,8 @@ LEANPROF_QUIET=1 "$lp" explain --why smoke -- 2000 > why.txt
 grep -q "1999×" why.txt
 
 echo "== leanprof explain --static (this Lean version's C), checked against the --auto run"
-"$lp" explain --static --no-build --report run.json --json > static.json
+# the scan builds the project first (a plain build: `run` builds only in leanprof's own tree)
+"$lp" explain --static --report run.json --json > static.json
 python3 - <<'PY'
 import json, sys
 d = json.load(open('static.json'))
