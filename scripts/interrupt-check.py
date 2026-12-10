@@ -4,7 +4,8 @@ directories, the dependencies' included: an instrumented build happens in
 leanprof's own tree (.lake/leanprof/build), so a run that works, fails, is
 interrupted or killed leaves every file of those builds byte for byte (by
 hash) and adds none. And `leanprof doctor` puts back what older versions of
-leanprof, which built in the project's directories, left aside.
+leanprof, which built in the project's directories, left aside, only into
+empty places: it never replaces or deletes a build's file.
 
     python3 scripts/interrupt-check.py [LEANPROF]
 
@@ -21,7 +22,8 @@ putting them back) got wrong is here, run against this one:
   the dependency during the run) with and without `--no-deps`, also when the
   link fails; `--no-deps` with a dependency never built; Lake's artifact
   cache, written first by the instrumented build or by a normal one; and
-  `doctor` removing instrumented objects from every package's build. Once
+  `doctor` leaving instrumented objects that no record names in every
+  package's build (a build with LEAN_CC set by hand). Once
   with Lake's default build directories, once with each package's `buildDir`
   configured, and once with the root's `leanLibDir` and `binDir` deeper than
   its `buildDir` (only Lake knows where the `buildDir` is);
@@ -31,10 +33,16 @@ putting them back) got wrong is here, run against this one:
   `bld/dep`);
 - a path dependency on another filesystem (/dev/shm), also when copying it
   into leanprof's tree fails partway;
-- what older versions left, put back by `doctor`: leanprof 0.1.0's stash and
-  kept executable; two records of one shared build directory, one of them
-  empty; and putting back interrupted by an error after one package and
-  retried.
+- what older versions left, put back by `doctor` where that replaces and
+  deletes nothing in a build: leanprof 0.1.0's stash and kept executable,
+  their places empty; the same with their places filled by its build (left
+  as they are, reported, the copies kept), then after `lake clean` and a
+  plain build (the copies that are the same dropped); two records of one
+  shared build directory, one of them empty; and putting back interrupted
+  by an error after one package and retried;
+- leanprof's own builds after a plain `lake build`: leanprof as a path
+  dependency (`../lp2`), the leanprof repository itself, and leanprof as a
+  git dependency, where `doctor` changes no file of any build.
 
 "Normal" is checked by running the program with LEANPROF_JSON set: an
 instrumented build writes a report, a normal one does not.
@@ -263,7 +271,8 @@ def smoke_checks():
         lake_build(work, "smoke")
         check("SIGKILL: a plain lake build afterwards is normal", smoke_normal(work))
         d = subprocess.run([LP, "doctor"], cwd=work, capture_output=True, text=True)
-        check("SIGKILL: doctor finds nothing to put back", "no instrumented build left" in d.stdout, d.stdout[-1500:])
+        check("SIGKILL: doctor finds nothing to put back", "nothing set aside by an older leanprof" in d.stdout,
+              d.stdout[-1500:])
 
         # a failure while preparing the instrumented build (compiling leanprof's runtime,
         # with a `cc` that fails)
@@ -417,13 +426,13 @@ def dep_checks(base, root_build, dep_build, root_bin="bin", root_lib=None):
         check(f"{what}: the project's builds and Lake's cache are as they were, nothing added", ok, diff)
         check(f"{what}: a plain lake build afterwards is normal", plain_build_normal(cenv))
 
-    # instrumented objects in the project's builds, as an older leanprof (or a build with
-    # LEAN_CC set to the wrapper by hand) left them: doctor scans every package's build
+    # instrumented objects in the project's builds, as a build with LEAN_CC set to the
+    # wrapper by hand leaves them: no record says what they are, so doctor leaves them (it
+    # never judges a build's file by its name or its contents)
     unbuilt()
     lake_build(proj)
     p = run([])
     ours = leanprof_objects(proj)
-    planted = 0
     for b in builds:
         for d, _, fs in os.walk(b):
             for f in fs:
@@ -434,20 +443,16 @@ def dep_checks(base, root_build, dep_build, root_bin="bin", root_lib=None):
                     dst = os.path.join(d, f)
                     shutil.copyfile(ours[rel], dst + ".planted")
                     os.replace(dst + ".planted", dst)
-                    planted += 1
     check(f"{label}doctor: the test starts with instrumented objects in both packages",
           any(".lake/packages" in o for o in instrumented(builds)) and
-          any(".lake/packages" not in o for o in instrumented(builds)), f"{planted} {instrumented(builds)}")
+          any(".lake/packages" not in o for o in instrumented(builds)), str(instrumented(builds)))
+    before = snapshot(builds, skip=[state])
     d = subprocess.run([LP, "doctor", "--json"], cwd=proj, capture_output=True, text=True)
-    removed = json.loads(d.stdout)["project"].get("removed_instrumented_objects", []) if d.stdout.strip() else []
-    check(f"{label}doctor: instrumented objects of the root package and the dependency are removed",
-          sorted(r["build_dir"] for r in removed) == sorted([os.path.normpath(os.path.join(dep_dir, dep_build)),
-                                                              os.path.normpath(root_build)])
-          and not instrumented(builds), d.stdout[-1500:])
-    check(f"{label}doctor: a plain lake build afterwards is normal", plain_build_normal())
-    d = subprocess.run([LP, "doctor"], cwd=proj, capture_output=True, text=True)
-    check(f"{label}doctor afterwards: nothing left in any package",
-          "no instrumented build left in the builds of 2 packages" in d.stdout, d.stdout[-1500:])
+    ok, diff = same_files(before, snapshot(builds, skip=[state]))
+    check(f"{label}doctor: objects no record names are left as they are, in every package", ok, diff)
+    check(f"{label}doctor: nothing set aside to report",
+          d.stdout.strip() and json.loads(d.stdout)["project"].get("legacy_set_aside", 0) is None, d.stdout[-1500:])
+    unbuilt()
 
 
 # --- path dependencies with their build inside, or the same as, the root's -----
@@ -591,12 +596,13 @@ exec {real} "$@"
 
 # --- what older versions left: put back by doctor -------------------------------
 
-def set_aside(build, stash, proj, skip=(), package_build=None):
+def set_aside(build, stash, proj, skip=(), package_build=None, fill=True):
     """What an older leanprof did before building: move every object (and
     Lake's records of it) of `build`, except under `skip`, to the same place
-    under `stash`, and put the instrumented one leanprof's tree holds in its
-    place (with no records); `build` is under the package's build directory
-    `package_build` (itself when None)."""
+    under `stash`; with `fill`, what its build did next: put the instrumented
+    one leanprof's tree holds in its place (with no records). `build` is under
+    the package's build directory `package_build` (itself when None). Returns
+    how many places were filled."""
     ours = leanprof_objects(proj)
     n = 0
     for d, sub, fs in os.walk(build):
@@ -607,10 +613,10 @@ def set_aside(build, stash, proj, skip=(), package_build=None):
                 dst = os.path.join(stash, os.path.relpath(src, build))
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.move(src, dst)
-                n += 1
                 rel = os.path.relpath(src, package_build or build)
-                if rel in ours:
+                if fill and rel in ours:
                     shutil.copyfile(ours[rel], src)
+                    n += 1
     return n
 
 
@@ -622,39 +628,94 @@ def legacy_record(proj, n, build):
     return os.path.join(rec, "objects")
 
 
+def doctor_json(proj):
+    d = subprocess.run([LP, "doctor", "--json"], cwd=proj, capture_output=True, text=True)
+    try:
+        return d, json.loads(d.stdout)["project"].get("legacy_set_aside")
+    except (ValueError, KeyError):
+        return d, None
+
+
+def smoke_project(work):
+    os.makedirs(work)
+    for f in ("lakefile.toml", "lake-manifest.json", "lean-toolchain"):
+        shutil.copy(os.path.join(ROOT, "Tests", "Smoke", f), work)
+    write(os.path.join(work, "Main.lean"), MAIN)
+    lake_build(work, "smoke")
+    subprocess.run([LP, "run", "smoke"], cwd=work, capture_output=True, env=ENV)
+    return os.path.join(work, ".lake", "build")
+
+
 def legacy_checks():
     base = tempfile.mkdtemp(prefix="leanprof-legacy-")
     try:
-        # leanprof 0.1.0: the root's `.lake/build/ir` objects in `normal-objects`, the
-        # executable in `saved`
-        work = os.path.join(base, "smoke")
-        os.makedirs(work)
-        for f in ("lakefile.toml", "lake-manifest.json", "lean-toolchain"):
-            shutil.copy(os.path.join(ROOT, "Tests", "Smoke", f), work)
-        write(os.path.join(work, "Main.lean"), MAIN)
-        lake_build(work, "smoke")
-        build = os.path.join(work, ".lake", "build")
+        # leanprof 0.1.0 interrupted before its build wrote anything: the root's `.lake/build/ir`
+        # objects in `normal-objects`, the executable in `saved`, their places empty
+        work = os.path.join(base, "smoke-empty")
+        build = smoke_project(work)
         before = snapshot([build])
-        subprocess.run([LP, "run", "smoke"], cwd=work, capture_output=True, env=ENV)
         set_aside(os.path.join(build, "ir"), os.path.join(work, ".lake", "leanprof", "normal-objects"), work,
-                  package_build=build)
+                  package_build=build, fill=False)
         saved = os.path.join(work, ".lake", "leanprof", "saved")
         os.makedirs(saved, exist_ok=True)
         for f in os.listdir(os.path.join(build, "bin")):
-            shutil.copy2(os.path.join(build, "bin", f), saved)
-        exe = os.path.join(build, "bin", "smoke")
-        shutil.copyfile(os.path.join(work, ".lake", "leanprof", "build", "0", "bin", "smoke"), exe)
-        check("leanprof 0.1.0's leftovers: the test starts with an instrumented build",
-              not smoke_normal(work) and instrumented([build]))
+            shutil.move(os.path.join(build, "bin", f), saved)
         left = snapshot([build])
         p = subprocess.run([LP, "run", "smoke"], cwd=work, capture_output=True, text=True, env=ENV)
         ok, diff = same_files(left, snapshot([build]))
         check("leanprof 0.1.0's leftovers: run says so, and leaves them for doctor",
               p.returncode == 0 and "leanprof doctor" in p.stderr and ok, f"{diff} {p.stderr[-500:]}")
-        d = subprocess.run([LP, "doctor"], cwd=work, capture_output=True, text=True)
+        d, legacy = doctor_json(work)
         ok, diff = same_files(before, snapshot([build]))
-        check("leanprof 0.1.0's leftovers: doctor puts the normal build back byte for byte",
-              ok and not left_aside(work) and smoke_normal(work), f"{diff} {d.stdout[-800:]}")
+        check("leanprof 0.1.0's leftovers, their places empty: doctor puts every file back byte for byte",
+              ok and not left_aside(work) and smoke_normal(work) and legacy is not None
+              and legacy["put_back"] > 0 and not legacy["differ"], f"{diff} {d.stdout[-800:]}")
+
+        # ... interrupted after its build: each place holds an instrumented object (and its
+        # executable the instrumented one). No record says so: doctor changes no file of the
+        # build, keeps what was set aside, and reports each place
+        work = os.path.join(base, "smoke-filled")
+        build = smoke_project(work)
+        stash = os.path.join(work, ".lake", "leanprof", "normal-objects")
+        filled = set_aside(os.path.join(build, "ir"), stash, work, package_build=build)
+        saved = os.path.join(work, ".lake", "leanprof", "saved")
+        os.makedirs(saved, exist_ok=True)
+        for f in os.listdir(os.path.join(build, "bin")):
+            shutil.copy2(os.path.join(build, "bin", f), saved)
+        shutil.copyfile(os.path.join(work, ".lake", "leanprof", "build", "0", "bin", "smoke"),
+                        os.path.join(build, "bin", "smoke"))
+        check("leanprof 0.1.0's leftovers, places filled: the test starts with an instrumented build",
+              filled > 0 and not smoke_normal(work) and instrumented([build]))
+        left = snapshot([build])
+        stashed = snapshot([stash, saved])
+        d, legacy = doctor_json(work)
+        after = snapshot([build])
+        # what it may do: put a file set aside (Lake's records of an object) where nothing is
+        back = {os.path.join(build, "ir", os.path.relpath(p, stash)) if p.startswith(stash + "/")
+                else os.path.join(build, "bin", os.path.relpath(p, saved)): h for p, h in stashed.items()}
+        changed = sorted(p for p in left if after.get(p) != left[p])
+        added = sorted(p for p in after if p not in left and back.get(p) != after[p])
+        check("leanprof 0.1.0's leftovers, places filled: doctor replaces and deletes no file of the build, "
+              "and adds only files set aside, where nothing was", not changed and not added, f"{changed[:5]} {added[:5]}")
+        kept = snapshot([stash, saved])
+        differ = [os.path.join(work, x["path"]) for x in (legacy or {}).get("differ", [])]
+        check("... keeps the copy set aside of every place it reports, and reports each filled one (a problem, "
+              "with the fix)", legacy is not None and len(differ) == filled + 1
+              and all(left[p] != stashed[os.path.join(work, x["set_aside"])] and
+                      stashed[os.path.join(work, x["set_aside"])] == kept.get(os.path.join(work, x["set_aside"]))
+                      for p, x in zip(differ, legacy["differ"]))
+              and sorted(legacy["left"]) == sorted([".lake/leanprof/normal-objects", ".lake/leanprof/saved"])
+              and json.loads(d.stdout)["problems"] >= 1, d.stdout[-1500:])
+        # the fix it gives: a clean plain build, which compiles the same normal objects (doctor
+        # then drops the copies set aside); what still differs (the executable's records) stays
+        subprocess.run(["lake", "clean"], cwd=work, check=True, stdout=subprocess.DEVNULL)
+        lake_build(work, "smoke")
+        rebuilt = snapshot([build])
+        d, legacy = doctor_json(work)
+        ok, diff = same_files(rebuilt, snapshot([build]))
+        check("after `lake clean` and a plain build: doctor changes no file of the build, and drops the copies "
+              "that are the same", ok and smoke_normal(work) and legacy is not None and legacy["already_there"] > 0,
+              f"{diff} {d.stdout[-1500:]}")
 
         # two records of one build directory (a dependency building in the root's), one of them
         # empty: the empty one removes nothing
@@ -662,10 +723,8 @@ def legacy_checks():
         bld = os.path.join(proj, "bld")
         subprocess.run([LP, "run", "proj"], cwd=proj, capture_output=True, env=ENV)
         before = snapshot([bld])
-        set_aside(bld, legacy_record(proj, 0, bld), proj)
+        set_aside(bld, legacy_record(proj, 0, bld), proj, fill=False)
         legacy_record(proj, 1, bld)
-        check("two records of one build directory: the test starts with an instrumented build",
-              bool(instrumented([bld])))
         d = subprocess.run([LP, "doctor"], cwd=proj, capture_output=True, text=True)
         ok, diff = same_files(before, snapshot([bld]))
         check("two records of one build directory: doctor puts every object back byte for byte",
@@ -678,8 +737,8 @@ def legacy_checks():
         dep_build = os.path.join(dep, ".lake", "build")
         subprocess.run([LP, "run", "proj"], cwd=proj, capture_output=True, env=ENV)
         before = snapshot([bld])
-        set_aside(dep_build, legacy_record(proj, 0, dep_build), proj)
-        set_aside(bld, legacy_record(proj, 1, bld), proj, skip=[dep])
+        set_aside(dep_build, legacy_record(proj, 0, dep_build), proj, fill=False)
+        set_aside(bld, legacy_record(proj, 1, bld), proj, skip=[dep], fill=False)
         ir = os.path.join(bld, "ir")
         with ReadOnly([ir]):
             d1 = subprocess.run([LP, "doctor"], cwd=proj, capture_output=True, text=True)
@@ -689,6 +748,73 @@ def legacy_checks():
         ok, diff = same_files(before, snapshot([bld]))
         check("putting back interrupted by an error, retried: every object of both packages is back byte for byte",
               ok and not left_aside(proj), f"{diff} {d2.stdout[-800:]}")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+# --- leanprof's own builds: doctor deletes nothing a plain build made ---------------
+
+def leanprof_dep_checks():
+    """leanprof as a path dependency (`../lp2`), as the project itself after `lake build
+    leanprof`, and as a git dependency: in each, `doctor` changes no file of any build
+    (its objects carry leanprof's runtime and the text of its own code)."""
+    base = tempfile.mkdtemp(prefix="leanprof-ownbuild-")
+    try:
+        # a copy of this checkout (its tracked files as they are now, and its build, so that
+        # little is compiled again), committed: a git dependency clones it
+        lp2 = os.path.join(base, "lp2")
+        tracked = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True).stdout
+        for rel in filter(None, tracked.decode().split("\0")):
+            src = os.path.join(ROOT, rel)
+            if os.path.isfile(src):
+                os.makedirs(os.path.dirname(os.path.join(lp2, rel)), exist_ok=True)
+                shutil.copy2(src, os.path.join(lp2, rel))
+        own = os.path.join(ROOT, ".lake", "build")
+        if os.path.isdir(own):
+            shutil.copytree(own, os.path.join(lp2, ".lake", "build"), symlinks=True)
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]
+        subprocess.run(git + ["init", "-q"], cwd=lp2, check=True)
+        subprocess.run(git + ["add", "-A"], cwd=lp2, check=True)
+        subprocess.run(git + ["commit", "-qm", "lp2"], cwd=lp2, check=True)
+
+        def doctor_leaves(what, proj, builds, build=("leanprof",)):
+            b = subprocess.run(["lake", "build", *build], cwd=proj, capture_output=True, text=True, env=ENV)
+            check(f"{what}: a plain lake build", b.returncode == 0, (b.stdout + b.stderr)[-1500:])
+            before = snapshot(builds)
+            d = subprocess.run([LP, "doctor", "--json"], cwd=proj, capture_output=True, text=True)
+            ok, diff = same_files(before, snapshot(builds))
+            j = json.loads(d.stdout) if d.stdout.strip() else {}
+            check(f"{what}: doctor changes no file of any build", ok and bool(before), diff)
+            check(f"{what}: doctor sees that the project depends on leanprof",
+                  j.get("project", {}).get("depends_on_leanprof") is True, d.stdout[-800:])
+
+        # the leanprof repository itself
+        doctor_leaves("leanprof itself", lp2, [os.path.join(lp2, ".lake", "build")])
+
+        def project(name, require):
+            proj = os.path.join(base, name)
+            write(os.path.join(proj, "lakefile.toml"),
+                  f'name = "{name}"\ndefaultTargets = ["{name}"]\n\n[[require]]\nname = "leanprof"\n{require}\n\n'
+                  f'[[lean_exe]]\nname = "{name}"\nroot = "Main"\n')
+            write(os.path.join(proj, "Main.lean"), MAIN)
+            shutil.copy(os.path.join(ROOT, "lean-toolchain"), proj)
+            return proj
+
+        # leanprof as a path dependency: its build is lp2's own
+        pd = project("pd", 'path = "../lp2"')
+        doctor_leaves("leanprof as a path dependency", pd,
+                      [os.path.join(pd, ".lake", "build"), os.path.join(lp2, ".lake", "build")],
+                      ("pd", "leanprof/leanprof"))
+
+        # leanprof as a git dependency: cloned under .lake/packages, its build there
+        gd = project("gd", f'git = "{lp2}"\nrev = "main"')
+        subprocess.run(["lake", "env", "true"], cwd=gd, capture_output=True, env=ENV)
+        cloned = os.path.join(gd, ".lake", "packages", "leanprof")
+        if os.path.isdir(cloned) and not os.path.isdir(os.path.join(cloned, ".lake", "build")):
+            shutil.copytree(os.path.join(lp2, ".lake", "build"), os.path.join(cloned, ".lake", "build"), symlinks=True)
+        doctor_leaves("leanprof as a git dependency", gd,
+                      [os.path.join(gd, ".lake", "build"), os.path.join(cloned, ".lake", "build")],
+                      ("gd", "leanprof/leanprof"))
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -707,5 +833,6 @@ nested_dep_checks()
 shared_dep_checks()
 cross_filesystem_checks()
 legacy_checks()
+leanprof_dep_checks()
 print("all interrupt checks passed" if failures == 0 else f"{failures} failed")
 sys.exit(1 if failures else 0)

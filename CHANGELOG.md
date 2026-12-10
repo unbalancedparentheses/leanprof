@@ -54,32 +54,43 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   tree, which the helper names with each package's sources
   (`LEANPROF_ILEAN_DIRS`): the project's own build may have none.
   `explain` reads the C of that tree first (then the project's
-  `.lake/build/ir`), the code that ran: its evidence lines name it. Every
-  object the wrapper compiles carries a marker (`c/instrumented.h`), and
-  `leanprof doctor` scans the build of every package, dependencies included,
-  where Lake says it is, and removes instrumented objects
-  (`removed_instrumented_objects` in `doctor --json`, each with its
-  `build_dir`), and says how large leanprof's tree is. What leanprof 0.1.0
-  and the development versions before this left aside
+  `.lake/build/ir`), the code that ran: its evidence lines name it.
+  `leanprof doctor` says how large leanprof's tree is. What leanprof
+  0.1.0 and the development versions before this left aside
   (`.lake/leanprof/normal-objects`, `.lake/leanprof/builds/`,
-  `.lake/leanprof/saved`) is left alone by `run`, which says so, and put
-  back by `doctor`: each object back to its place, replacing the
-  instrumented one there, removing nothing else (so a retried restore, or
-  two records of one build directory, lose nothing).
+  `.lake/leanprof/saved`) is left alone by `run`, which says so. `doctor`
+  puts a file set aside back only where its place is empty, drops the
+  copy where its place holds the same bytes, and otherwise replaces and
+  deletes nothing: no such version recorded what it compiled in a build,
+  nor its hash, so a build's file may be its instrumented object or a later
+  plain build's. Those places are reported (`legacy_set_aside` in `doctor
+  --json`: `differ`, and the stashes `left`), with how to rebuild. Nothing
+  in a build is judged by its name or contents any more: the marker every
+  instrumented object carried, and the scan of every package's build for
+  it (or for `leanprof_` in a project that seemed not to depend on
+  leanprof), are gone. The scan deleted leanprof's own normal objects when
+  leanprof is a path dependency (taken for "not a dependency") or the
+  project itself (the marker's text is a string of leanprof's own code).
+  Whether a project depends on leanprof is now whether Lake names a
+  package `leanprof` in its workspace (root, git or path dependency): a
+  path dependency was missed, so `run` also linked a second copy of the
+  runtime there.
   `scripts/interrupt-check.py` (CI) checks every file of the project's
   builds by hash before and after, with the builds read-only during the
   runs: a run that works, whose program fails or whose link fails, SIGTERM,
   SIGHUP, SIGINT (`run`, `measure`, `measure-pair`) and SIGKILL, a failed
   runtime compile, a fresh clone with and without `--no-deps`, a dependency
-  never built, Lake's artifact cache written first by either build, `doctor`
-  on instrumented objects in both packages, with Lake's default build
-  directories, with `buildDir` configured in both packages, and with the
+  never built, Lake's artifact cache written first by either build, with
+  Lake's default build directories, with `buildDir` configured in both packages, and with the
   root's `leanLibDir` and `binDir` deeper than its `buildDir`; a dependency
   building inside the root's build directory and one sharing it (`--no-deps`,
   every package, a failing link); a dependency on another filesystem, also
-  when copying it fails partway; and `doctor` on what 0.1.0 left, on two
-  records of one shared build directory, and on a restore that fails after
-  one package and is retried. A fresh clone's run checks that a
+  when copying it fails partway; `doctor` on what 0.1.0 left, on two
+  records of one shared build directory, on a restore that fails after
+  one package and is retried, and on places a later build filled (left
+  as they are, and reported); and `doctor` after a plain `lake build` of
+  leanprof as a path dependency, as a git dependency, and as the project
+  itself, which changes no file of any build. A fresh clone's run checks that a
   dependency's copy sites have its source positions.
 - Programs built with Lean 4.36 failed to link with leanprof's runtime
   (`undefined symbol: lean_string_data`): Lean 4.36 implements
@@ -148,7 +159,12 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   decides how the rest parses, with Lean's own elaborators (`namespace`,
   `section`, `end`, `open`, and the parser a `syntax`, `notation`, `macro`
   or `elab` declares, not its rules); an imported command ran there too
-  before, so its effects (a file written) happened twice. And the options
+  before, so its effects (a file written) happened twice. Nor do the
+  imports' initializers run there (an `initialize` that writes a file
+  wrote it twice): the imports are loaded with every extension's imported
+  entries but no `[init]` declaration run, no plugin or shared library
+  loaded; what only an initializer declares is missing, and a command
+  needing it counts as not parsed. And the options
   are read before the file is elaborated, so a file that turns the counters
   off is elaborated once, without them, not once with and again without;
   when they cannot all be read (no driver for that Lean, or a command that

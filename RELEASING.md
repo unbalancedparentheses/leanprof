@@ -29,9 +29,7 @@ It must include:
   executable of this project");
 - the fixes in the Unreleased section of [CHANGELOG.md](CHANGELOG.md) from
   profiling a large Lean 4.34.1 project (#3, #4, #5, #7, #8, #9), with the
-  driver built from this source (`--sequential`, the counting options), and
-  `c/instrumented.h` in the archive's `c/` (`scripts/leanprof-cc` includes
-  it in every object it compiles);
+  driver built from this source (`--sequential`, the counting options);
 - the schema changes those fixes made, called out in the release notes:
   `elab.json` version 4 (schema `leanprof.elab` version 2: costs named
   `total`, `elab`, `kernel`, `compile`, `lint`, in the report's `unit`;
@@ -42,7 +40,8 @@ It must include:
   0.2.0's: `compare` refuses them (exit code 2, `comparable: false` in
   `compare --json`) and so does `elab --since-last`. `elab.json` also has
   `times_missing` (and `sequential`, `times_missing` per file), and
-  `doctor --json`'s `removed_instrumented_objects` name a `build_dir`.
+  `doctor --json` has `legacy_set_aside` (what an older leanprof set
+  aside: put back, already there, and the places left as they are).
 
 The version is 0.2.0, not 0.1.1: there are new commands and schema
 versions. Remove this section when the release is out.

@@ -750,7 +750,9 @@ parsed is what `lean` parses: a value on the next line, the imports' notation, n
 file declares or opens. Nothing of the file is elaborated or evaluated but what decides
 how the rest parses, by Lean's own elaborators (`parsingCommand`): every other command,
 an imported custom command among them, is only parsed, so that nothing the file does
-happens twice (here, and in the `lean` that profiles it). Linters do not run. Each
+happens twice (here, and in the `lean` that profiles it). For the same reason the imports'
+initializers do not run (`loadImportsOnly`), nor are plugins or shared libraries loaded.
+Linters do not run. Each
 `set_option` (command, `set_option ... in`, term, tactic) is printed as
 `{"name", "value", "line"}`, then `{"unparsed": N}`: commands that did not parse here
 (syntax a command that is not run here would have declared). Each of those is printed
@@ -817,9 +819,34 @@ def optionsNamed (decls : OptionDecls) (text : String) : Array String := Id.run 
       word := ""
   return out
 
+/-- The imports' environment as `lean` loads it (`processHeaderCore`), but for one
+thing: no imported module's initializer runs (its `initialize` blocks; no plugin is
+loaded). `lean`, which profiles the file afterwards, runs them; run here as well, an
+effect they have outside Lean (a file written, a process started) would happen twice.
+Each environment extension Lean registers gets the imported entries, as `importModules
+(loadExts := true)` gives them, but without its step that runs the `[init]` declarations:
+the notation, syntax and scoped entries the file is parsed with are such entries. What
+only an imported initializer declares (an extension, a parser alias, an option) is not
+there; a command that needs it does not parse, and is reported as such (`unparsed`). -/
+def loadImportsOnly (imports : Array Import) (isModule : Bool) (opts : Options) (msgs : MessageLog)
+    (inputCtx : Parser.InputContext) (startPos : String.Pos.Raw) (trustLevel : UInt32)
+    (setup? : Option ModuleSetup) (mainModule : Name) : IO (Environment × MessageLog) := do
+  try
+    let env ← importModules (loadExts := false) (level := if isModule then .exported else .private)
+      imports opts trustLevel (arts := setup?.map (·.importArts) |>.getD {})
+    let mut env := env
+    for ext in ← persistentEnvExtensionsRef.get do
+      let s := ext.toEnvExtension.getState (asyncMode := .sync) env
+      let state ← ext.addImportedFn s.importedEntries { env, opts }
+      env := ext.toEnvExtension.setState (asyncMode := .sync) env { s with state := state }
+    return (env.setMainModule mainModule |>.setModulePackage (setup?.bind (·.package?)), msgs)
+  catch e =>
+    let pos := inputCtx.fileMap.toPosition startPos
+    let msg : Message := { fileName := inputCtx.fileName, data := toString e, pos }
+    return (← mkEmptyEnvironment, msgs.add msg)
+
 def setOptionsRun (a : Args) : IO UInt32 := do
   initSearchPath (← findSysroot)
-  unsafe enableInitializersExecution
   let input ← IO.FS.readFile a.file
   let inputCtx := Parser.mkInputContext input a.file
   let setup? ← a.setup.mapM ModuleSetup.load
@@ -829,11 +856,13 @@ def setOptionsRun (a : Args) : IO UInt32 := do
   let mut opts : Options := {}
   if let some s := setup? then opts := opts.mergeBy (fun _ _ v => v) s.options.toOptions
   opts := Elab.async.set opts false
-  if let some s := setup? then s.dynlibs.forM Lean.loadDynlib
+  -- the setup's shared libraries are not loaded: their code would run without its
+  -- module's initializer (`loadImportsOnly`); the imports' code is interpreted instead
   let (header, parserState, msgs) ← Parser.parseHeader inputCtx
   let header : HeaderSyntax := header
-  let (env, msgs) ← loadHeader header (setup?.bind (·.imports?) |>.getD header.imports)
-    (setup?.any (·.isModule) || header.isModule) opts msgs inputCtx (believerTrustLevel () + 1) setup? mainModule
+  let (env, msgs) ← loadImportsOnly (setup?.bind (·.imports?) |>.getD header.imports)
+    (setup?.any (·.isModule) || header.isModule) opts msgs inputCtx header.startPos (believerTrustLevel () + 1)
+    setup? mainModule
   if msgs.hasErrors then
     for m in msgs.toList do IO.eprintln (← m.toString)
     return 3

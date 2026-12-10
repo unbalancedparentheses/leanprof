@@ -13,9 +13,9 @@ first argument, it loads the workspace with that Lean's Lake (`libLake_shared`,
 the code `lake` runs):
 
 - `leanprof-lake-builds SYSROOT` prints one JSON object per package, each path
-  absolute: `{"root": true|false, "dir", "build_dir", "ir_dir", "bin_dir"}`.
-  `leanprof doctor` scans each package's build for instrumented objects, and
-  `leanprof run` gives each a build directory of leanprof's own.
+  absolute: `{"root": true|false, "name", "dir", "build_dir", "ir_dir", "bin_dir"}`.
+  `leanprof run` gives each a build directory of leanprof's own, and links
+  leanprof's runtime itself unless a package is named `leanprof`.
 - `leanprof-lake-builds SYSROOT --build MAP ROOT EXE` builds `EXE` as `lake exe
   EXE` would (`parseExeTargetSpec`, `LeanExe.fetch`), with every package's
   `buildDir` replaced by the one `MAP` names for it (lines
@@ -178,7 +178,7 @@ def main (args : List String) : IO UInt32 := do
     | [] =>
       for p in ws.packages do
         IO.println <| Lean.Json.compress <| Lean.Json.mkObj [
-          ("root", Lean.Json.bool (p.dir == ws.root.dir)),
+          ("root", Lean.Json.bool (p.dir == ws.root.dir)), ("name", Lean.Json.str p.prettyName),
           ("dir", Lean.Json.str p.dir.toString), ("build_dir", Lean.Json.str p.buildDir.toString),
           ("ir_dir", Lean.Json.str p.irDir.toString), ("bin_dir", Lean.Json.str p.binDir.toString)]
       return 0

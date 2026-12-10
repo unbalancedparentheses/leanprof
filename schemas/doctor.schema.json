@@ -112,32 +112,71 @@
           "description": "what `leanprof` with no arguments profiles; `ambiguous` lists the executables, never choosing between them"
         },
         "depends_on_leanprof": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Lake names a package `leanprof` in the workspace: the root, a git or a path dependency"
         },
         "restored_instrumented_build": {
           "type": "boolean",
-          "description": "an interrupted run of a leanprof before 0.2.0 (which built in the project's own build directories) had left normal objects or executables aside; they were put back"
+          "description": "an interrupted run of a leanprof before 0.2.0 (which built in the project's own build directories) had set normal objects or executables aside; `legacy_set_aside` says what was put back and what was left"
         },
-        "removed_instrumented_objects": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "build_dir": {
-                "type": "string",
-                "description": "the package's build directory (its `buildDir`, as Lake reports it), relative to the project when inside it"
+        "legacy_set_aside": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "what an interrupted run of a leanprof before 0.2.0 had set aside (null: nothing). A file goes back only where its place is empty; its copy is dropped where the place holds the same bytes; nothing in a build is replaced or deleted otherwise, since no such version recorded what it compiled there",
+          "properties": {
+            "build_dirs": {
+              "type": "array",
+              "items": {
+                "type": "string"
               },
-              "objects": {
-                "type": "integer",
-                "minimum": 1
+              "description": "the build directories it had set files aside from, relative to the project when inside it"
+            },
+            "put_back": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "files put back where their place was empty"
+            },
+            "already_there": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "copies dropped: their place holds the same bytes"
+            },
+            "differ": {
+              "type": "array",
+              "description": "places holding something else than the copy set aside for them (an instrumented object of that run, or a later build's): both left as they are",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "set_aside": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "set_aside"
+                ]
               }
             },
-            "required": [
-              "build_dir",
-              "objects"
-            ]
+            "left": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "the stashes still holding those copies"
+            }
           },
-          "description": "instrumented objects in the project's builds (left by a leanprof before 0.2.0, a build with LEAN_CC set to the wrapper, Lake's artifact cache), found in the build directory of each package, dependencies included, and removed with Lake's records of them, so that the next `lake build` compiles them normally"
+          "required": [
+            "build_dirs",
+            "put_back",
+            "already_there",
+            "differ",
+            "left"
+          ]
         }
       },
       "required": [

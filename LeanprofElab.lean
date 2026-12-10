@@ -1154,7 +1154,8 @@ def overridesForced (name value : String) : Bool :=
 `lean` lets a file's `set_option` win over `-D` and the setup's options. Read with Lean's
 own parser, by the driver (`--set-options`: the file's imports and setup loaded, its commands
 parsed as `lean` parses them, a value on another line, notation; none of them run but those
-that decide how the rest parses, so read before the file is elaborated). An error says why they
+that decide how the rest parses, nor any imported initializer, so read before the file is
+elaborated). An error says why they
 could not all be read: no driver for this Lean, or a command that did not parse without
 elaborating the file (syntax an imported command declares) and names one of the options: one
 that names none of them cannot set them, as no `set_option` can without naming its option. A

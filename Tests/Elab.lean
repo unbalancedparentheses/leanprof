@@ -200,13 +200,14 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
   let lb ← Leanprof.LakeBuilds.helper.cachedDir "/a/lean" "0123456789abcdef"
   check "lake builds: the helper is cached apart from the drivers, linked against Lake"
     (lb.parent.bind (·.fileName) == some "lake-builds" && Leanprof.LakeBuilds.helper.libs == #["Lake_shared"]) s!"{lb}"
-  let line (root : Bool) (dir build ir bin : String) : String :=
-    s!"\{\"root\":{root},\"dir\":\"{dir}\",\"build_dir\":\"{build}\",\"ir_dir\":\"{ir}\",\"bin_dir\":\"{bin}\"}"
-  let out := line false "/p/../dep" "/p/../dep/out" "/p/../dep/out/ir" "/p/../dep/out/bin" ++ "\n" ++
+  let line (root : Bool) (dir build ir bin : String) (name := "p") : String :=
+    s!"\{\"root\":{root},\"name\":\"{name}\",\"dir\":\"{dir}\",\"build_dir\":\"{build}\",\"ir_dir\":\"{ir}\",\"bin_dir\":\"{bin}\"}"
+  let out := line false "/p/../dep" "/p/../dep/out" "/p/../dep/out/ir" "/p/../dep/out/bin" "leanprof" ++ "\n" ++
     line true "/p" "/p/bld" "/p/bld/ir" "/p/bld/artifacts/bin" ++ "\n"
-  check "lake builds: each package's buildDir as Lake says, root first, paths without `..`"
-    ((Leanprof.LakeBuilds.parse out).toOption == some #[{ dir := "/p/bld", bin := "/p/bld/artifacts/bin", root := true },
-      { dir := "/dep/out", bin := "/dep/out/bin", root := false }]) s!"{repr (Leanprof.LakeBuilds.parse out |>.toOption)}"
+  check "lake builds: each package's buildDir and name as Lake says, root first, paths without `..`"
+    ((Leanprof.LakeBuilds.parse out).toOption == some #[{ dir := "/p/bld", bin := "/p/bld/artifacts/bin", root := true, name := "p" },
+      { dir := "/dep/out", bin := "/dep/out/bin", root := false, name := "leanprof" }])
+    s!"{repr (Leanprof.LakeBuilds.parse out |>.toOption)}"
   check "lake builds: objects outside the buildDir, a buildDir that is the package, no root: refused"
     ((Leanprof.LakeBuilds.parse (line true "/p" "/p/bld" "/p/ir" "/p/bld/bin")).toOption.isNone &&
      (Leanprof.LakeBuilds.parse (line true "/p" "/p" "/p/ir" "/p/bin")).toOption.isNone &&

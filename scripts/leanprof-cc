@@ -76,11 +76,6 @@ set -- \
   -Dlean_io_map_task=leanprof_io_map_task \
   -Dlean_io_bind_task=leanprof_io_bind_task \
   "$@"
-# Every object it compiles is marked (c/instrumented.h), so that `leanprof
-# doctor` can tell instrumented objects from normal ones in any build.
-case " $* " in
-  *" -c "*) set -- -include "$(cd "$(dirname "$0")/.." && pwd)/c/instrumented.h" "$@" ;;
-esac
 # LEANPROF_ALLOCS=1 also counts allocations made by compiled Lean code.
 if [ "${LEANPROF_ALLOCS:-}" = 1 ]; then
   set -- \

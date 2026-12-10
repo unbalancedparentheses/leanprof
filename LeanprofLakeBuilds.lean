@@ -33,6 +33,8 @@ structure PackageBuild where
   /-- Its binary directory (absolute), where Lake puts its executables. -/
   bin : FilePath
   root : Bool
+  /-- The package's name (`leanprof` for leanprof, wherever it comes from). -/
+  name : String := ""
   deriving Inhabited, BEq, Repr
 
 /-- `p` (absolute) without `.` and `..` components, nor repeated separators:
@@ -64,7 +66,9 @@ def parse (out : String) : Except String (Array PackageBuild) := do
       throw s!"the package in {pkg} compiles its objects in {ir}, outside its build directory {dir}: leanprof copies and scans a package's build directory only"
     if dir == pkg || (dir.components.length ≤ 2) then
       throw s!"the package in {pkg} builds in {dir}: leanprof does not copy or scan a whole package directory"
-    pkgs := pkgs.push { dir, bin := ← path "bin_dir", root := ← j.getObjValAs? Bool "root" }
+    let root ← j.getObjValAs? Bool "root"
+    let name ← j.getObjValAs? String "name"
+    pkgs := pkgs.push { dir, bin := ← path "bin_dir", root, name }
   unless pkgs.any (·.root) do throw "leanprof-lake-builds names no root package"
   return pkgs.filter (·.root) ++ pkgs.filter (!·.root)
 

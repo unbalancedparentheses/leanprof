@@ -35,7 +35,8 @@ guard would fail on them, and the file be profiled again without counts).
 And `Proj/U.lean`: an imported command (`Proj/Effect.lean`) that appends to a
 file, then notation the file declares and opens, then `set_option diagnostics
 false`: with `--no-driver` the option is found, and the command runs exactly
-once (reading the options parses commands, it does not run them).
+once (reading the options parses commands, it does not run them); so does
+the module's `initialize` (reading the options runs no initializer).
 
 And `Proj/V.lean` and `Proj/X.lean`: notation an imported command declares when
 it runs, which the options are read without running: a command using it does not
@@ -79,6 +80,11 @@ package proj where
     "Proj.lean": "import Proj.A\nimport Proj.W\nimport Proj.N\nimport Proj.S\nimport Proj.C\nimport Proj.M\nimport Proj.G\nimport Proj.U\nimport Proj.V\nimport Proj.X\n",
     "Proj/Effect.lean": """import Lean
 open Lean Elab Command
+/-- Appends `i` to the file `LEANPROF_INIT_EFFECT` names, when a program that runs
+initializers imports this module: an effect outside Lean. -/
+initialize do
+  if let some f ← IO.getEnv "LEANPROF_INIT_EFFECT" then
+    IO.FS.withFile f .append fun h => h.putStr "i"
 /-- Appends `x` to the file `LEANPROF_EFFECT` names: an effect outside Lean. -/
 elab "append_x" : command => do
   if let some f ← IO.getEnv "LEANPROF_EFFECT" then
@@ -248,17 +254,26 @@ try:
     # file's options with `--no-driver` parses it and does not run it, so profiling the file
     # runs it once, in `lean`; notation the file declares (infix, syntax with its rules) or
     # opens (scoped, imported) is parsed as `lean` parses it, so the option after it is seen
+    # (and an imported `initialize` that appends to a file: reading the options does not
+    # run the imports' initializers, so it runs once, where the file is profiled)
     effect = os.path.join(d, "effect.txt")
+    init_effect = os.path.join(d, "init-effect.txt")
     for what, flags in (("lean", ["--no-driver"]), ("driver", [])):
-        if os.path.exists(effect):
-            os.remove(effect)
+        for f in (effect, init_effect):
+            if os.path.exists(f):
+                os.remove(f)
         os.environ["LEANPROF_EFFECT"] = effect
+        os.environ["LEANPROF_INIT_EFFECT"] = init_effect
         try:
             p, j = elab(d, *flags, "--counts", "Proj/U.lean")
         finally:
             del os.environ["LEANPROF_EFFECT"]
+            del os.environ["LEANPROF_INIT_EFFECT"]
         ran = open(effect).read() if os.path.exists(effect) else ""
         check(f"{what}: an imported command that appends to a file runs exactly once", ran == "x",
+              (ran, p.stderr[-1500:]))
+        ran = open(init_effect).read() if os.path.exists(init_effect) else ""
+        check(f"{what}: an imported initializer that appends to a file runs exactly once", ran == "i",
               (ran, p.stderr[-1500:]))
         f = files(j).get("Proj/U.lean", {})
         if flags:

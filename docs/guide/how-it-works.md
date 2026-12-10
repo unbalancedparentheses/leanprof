@@ -99,20 +99,18 @@ Versions of leanprof before 0.2.0 built in the project's own build
 directories, setting each package's normal objects aside and putting them
 back afterwards; an interrupted run could leave them aside (in
 `.lake/leanprof/normal-objects`, `.lake/leanprof/builds/` and
-`.lake/leanprof/saved`). `leanprof run` says so and leaves them;
-`leanprof doctor` moves each object set aside back to its place, replacing
-the instrumented one there, and removes nothing else from a build but
-instrumented objects, found by their marker: putting back again after an
-interruption, or two records of one shared build directory, lose nothing.
-
-Every object the wrapper compiles carries the text `leanprof: instrumented
-object` ([`c/instrumented.h`](../../c/instrumented.h)). `leanprof doctor`
-looks for it in the build of every package, dependencies included (in a
-project that does not depend on leanprof, also for any reference to
-leanprof's runtime, which objects of older versions have), and removes what
-it finds with Lake's records, so the next `lake build` compiles normal
-objects: the state an older leanprof could leave, or a build with
-`LEAN_CC` set to the wrapper by hand.
+`.lake/leanprof/saved`). `leanprof run` says so and leaves them.
+`leanprof doctor` puts a file set aside back only where its place is
+empty, and drops the copy set aside where its place holds the same bytes.
+It replaces and deletes nothing else: none of those versions recorded what
+it compiled in a build, nor a hash of it, so a file in a build may be an
+instrumented object of that run or a later plain build's, and nothing in a
+build is judged by its name or its contents. Such places are reported
+(`legacy_set_aside` in `doctor --json`), with the fix: if a plain
+`lake build` fails to link or its program writes leanprof reports, `lake
+clean` the package and build again, then delete what is still set aside.
+Putting back again after an interruption, or two records of one shared
+build directory, lose nothing.
 
 ## Self-check: is copy detection working?
 
