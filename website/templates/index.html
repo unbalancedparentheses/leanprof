@@ -2,8 +2,12 @@
   <div class="lede">
     <h1>One stray reference, and <code>arr.push</code> copies the whole array.</h1>
     <div class="opening">{{opening}}</div>
-    <p class="cta"><a class="button" href="docs/guide/getting-started.html">Get started</a>
-    <a href="https://github.com/lambdaclass/leanprof">Source on GitHub</a></p>
+    <p class="cta">
+      <a class="button" href="docs/guide/getting-started.html">Get started</a>
+      <a class="button ghost" href="docs/profiles/mathlib-v4.35.0-all/index.html">Explore all 8,624 Mathlib modules</a>
+      <a href="viewer/index.html">Drop a JSON report</a>
+      <a href="https://github.com/lambdaclass/leanprof">GitHub</a>
+    </p>
   </div>
 
   <div class="evidence">
@@ -23,6 +27,29 @@
   </div>
 </section>
 
+<section class="explorer" id="mathlib-explorer">
+  <div class="explorer-card">
+    <div class="explorer-head">
+      <p class="eyebrow">Live compile-time atlas · Mathlib v4.35.0</p>
+      <h2>Browse all 8,624 Mathlib modules in your browser</h2>
+      <p class="explorer-sub">Every folder, module, declaration, and exact tactic/term range in Mathlib <code>v4.35.0</code> — measured in exact heartbeats, with repeated operations, unfolded definitions, and source lines loaded on demand.</p>
+    </div>
+    <dl class="stats">
+      <div><dt>Modules</dt><dd>8,624</dd></div>
+      <div><dt>Total heartbeats</dt><dd>261.55 G</dd></div>
+      <div><dt>Declarations</dt><dd>532,932</dd></div>
+      <div><dt>Exact tactic &amp; term ranges</dt><dd>2,262,367</dd></div>
+    </dl>
+    <p class="explorer-note">Library-wide hotspots: <code>DFunLike.coe</code> (6.42 GHB across 51,832 sites), <code>Membership.mem</code> (5.99 GHB across 58,586 sites), and <code>cat_disch</code> (4.99 GHB across 8,519 calls). Slowest file: <code>AlgebraicGeometry/Modules/Tilde.lean</code> (879.2 MHB).</p>
+    <p class="cta">
+      <a class="button" href="docs/profiles/mathlib-v4.35.0-all/index.html">Open full Mathlib explorer</a>
+      <a class="button ghost" href="docs/profiles/batteries-v4.35.0/index.html">Batteries (195 modules)</a>
+      <a href="viewer/index.html">Open your own JSON in Viewer</a>
+      <a href="docs/profiles/README.html">All published profiles</a>
+    </p>
+  </div>
+</section>
+
 <section class="why" id="why">
   <h2>Where leanprof wins, and where it does not</h2>
   <div class="intro">{{why_intro}}</div>
@@ -34,7 +61,7 @@
   <p>No changes to your project and no dependency: leanprof builds its runtime for your Lean version (4.34 and later) and puts your normal build back afterwards.</p>
   <ol class="steps">
     <li><p>Install the command.</p>
-<pre class="code"><code><span class="gp">$ </span>git clone https://github.com/lambdaclass/leanprof <span class="o">&amp;&amp;</span> sh leanprof/scripts/install.sh</code></pre></li>
+<pre class="code"><code><span class="gp">$ </span>curl -sSfL https://raw.githubusercontent.com/lambdaclass/leanprof/main/scripts/install.sh | sh</code></pre></li>
     <li><p>In your Lake project, run an executable with its arguments.</p>
 <pre class="code"><code><span class="gp">$ </span>leanprof run myapp -- args</code></pre></li>
     <li><p>Ask why each copy happened.</p>
