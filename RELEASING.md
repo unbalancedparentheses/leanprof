@@ -26,7 +26,7 @@ It must include:
 - `build-memory` (`leanprof build-memory`, and the driver's `--memory` mode
   it runs), checked on the installed archive: `leanprof build-memory --help`
   prints its usage (v0.1.0 says "`build-memory` is neither a command nor an
-  executable of this project");
+  executable of this project"), and `export-radar`, which came after it;
 - the fixes in the Unreleased section of [CHANGELOG.md](CHANGELOG.md) from
   profiling a large Lean 4.34.1 project (#3, #4, #5, #7, #8, #9), with the
   driver built from this source (`--sequential`, the counting options);

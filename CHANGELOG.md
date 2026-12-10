@@ -49,7 +49,9 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   directory in that tree (`LEANPROF_ROOT_BUILD`). The instrumented build
   has a Lake cache of its own (`.lake/leanprof/build/lake-cache`): Lake keys
   a C object by inputs that do not include `LEAN_CC`. `--keep` is accepted
-  and changes nothing (the instrumented executable always stays). The
+  and changes nothing (the instrumented executable always stays); the
+  report says where it is (`provenance.workload.binary`, relative to the
+  project), which `bench/run.py` copies each configuration's from. The
   program reads its functions' positions from the `.ilean` files of that
   tree, which the helper names with each package's sources
   (`LEANPROF_ILEAN_DIRS`): the project's own build may have none.
@@ -248,6 +250,21 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   cost, and `report-md` exits 2 (the GitHub Action posts the comment and
   fails). New `scripts/check-html-incomparable.py` (CI) checks `compare`,
   `html` and `report-md` on the same pairs.
+- `run --retained` named an object's own kind among what holds it ("held
+  by: constructor, Array, IO.Ref" for the pairs an Array holds) when the
+  runtime was compiled with gcc, as on Linux CI. A chain of holders folds
+  runs of one kind of holder by comparing steps as bytes, and a step's
+  padding is not kept when it is returned by value: gcc left garbage there.
+  A step and a path now have no padding (named fields, zeroed, checked by
+  `_Static_assert`).
+- The runtime did not compile with Lean's 4.38 nightlies, whose `lean.h`
+  no longer defines `LeanMPZ` (tag 250, now unused): big numbers are
+  classified by that tag only where `lean.h` defines it.
+- On Linux, `run`, `measure` and `measure-pair` wrote the program's output
+  to `/tmp/leanprof-perf-out-PID.tmp` and `-err-`, names another user of
+  the machine could create first as links to a file of yours: the output
+  now goes to a directory only you can enter (`IO.FS.createTempDir`),
+  removed afterwards.
 
 ### `elab --why`: unfold your own wrapper first
 

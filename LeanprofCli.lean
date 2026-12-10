@@ -2229,16 +2229,18 @@ def runWithHardware (cmd : String) (args : Array String) (env : Array (String ×
   if System.Platform.isOSX || System.Platform.isWindows then
     return (← guardedOutput { cmd, args, cwd, env, stdin := .null }, none, none)
   guardSignals 0
-  let pid ← IO.Process.getPID
-  let outPath : FilePath := s!"/tmp/leanprof-perf-out-{pid}.tmp"
-  let errPath : FilePath := s!"/tmp/leanprof-perf-err-{pid}.tmp"
+  -- the child's output goes to files in a directory only this user can enter (`createTempDir`),
+  -- not to names in the shared temporary directory, which another user could make links of first
+  let dir ← IO.FS.createTempDir
+  let outPath := dir / "stdout"
+  let errPath := dir / "stderr"
   let envArr := env.map fun (k, v?) => match v? with | some v => s!"{k}={v}" | none => k
   let cwdStr := (cwd.map (·.toString)).getD ""
-  let (code, ins, cyc) ← perfRunRaw cmd args envArr cwdStr outPath.toString errPath.toString
-  let stdout ← try IO.FS.readFile outPath catch _ => pure ""
-  let stderr ← try IO.FS.readFile errPath catch _ => pure ""
-  try IO.FS.removeFile outPath catch _ => pure ()
-  try IO.FS.removeFile errPath catch _ => pure ()
+  let ((code, ins, cyc), stdout, stderr) ← try
+      let r ← perfRunRaw cmd args envArr cwdStr outPath.toString errPath.toString
+      pure (r, ← (try IO.FS.readFile outPath catch _ => pure ""), ← (try IO.FS.readFile errPath catch _ => pure ""))
+    finally
+      try IO.FS.removeDirAll dir catch _ => pure ()
   return ({ exitCode := code, stdout, stderr },
     if ins > 0 then some ins.toNat else none,
     if cyc > 0 then some cyc.toNat else none)

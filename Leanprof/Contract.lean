@@ -274,9 +274,11 @@ def platform : Json :=
   Json.mkObj [("target", Json.str System.Platform.target),
     ("os", Json.str (if System.Platform.isOSX then "macos" else if System.Platform.isWindows then "windows" else "linux"))]
 
-/-- The workload: the executable (and its binary's hash, when given), the
-arguments and their hash, and each argument that names a file with that
-file's hash (the program's inputs). -/
+/-- The workload: the executable (and, when given, the binary that ran and its
+hash), the arguments and their hash, and each argument that names a file with
+that file's hash (the program's inputs). The binary is relative to the current
+directory when it is under it (`run`'s instrumented build, in
+`.lake/leanprof/build`), so a report names no home directory for it. -/
 def workload (exe : String) (args : Array String) (binary : Option System.FilePath := none) : IO Json := do
   let mut inputs : Array Json := #[]
   for a in args.toList.take 64 do
@@ -286,9 +288,12 @@ def workload (exe : String) (args : Array String) (binary : Option System.FilePa
   let bin ← match binary with
     | some b => pure ((← hashFile b).map Json.str |>.getD Json.null)
     | none => pure Json.null
-  return Json.mkObj [("executable", Json.str exe), ("args", toJson args),
-    ("args_hash", Json.str (fnv1a ("\x00".intercalate args.toList).toUTF8)), ("binary_hash", bin),
-    ("inputs", Json.arr inputs)]
+  let cwd := (← IO.currentDir).toString
+  let shown (b : System.FilePath) : String :=
+    if b.toString.startsWith (cwd ++ "/") then (b.toString.drop (cwd.length + 1)).toString else b.toString
+  return Json.mkObj ([("executable", Json.str exe)] ++ (binary.map fun b => ("binary", Json.str (shown b))).toList ++
+    [("args", toJson args), ("args_hash", Json.str (fnv1a ("\x00".intercalate args.toList).toUTF8)), ("binary_hash", bin),
+    ("inputs", Json.arr inputs)])
 
 /-- The provenance of a document made now, in the current directory. -/
 def provenance (work : Json) (build : Json) : IO Json := do

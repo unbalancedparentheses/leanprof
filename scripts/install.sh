@@ -70,7 +70,7 @@ say() { echo "leanprof install: $*" >&2; }
 # the commands the documentation describes: those of `leanprof help` at this
 # revision of the script (scripts/install-check.py keeps them in step). A
 # release made before one of them existed lacks it.
-documented="run stat sample elab build-memory compare measure measure-pair judge report-md explain fix experiment html top dump mcp doctor help"
+documented="run stat sample elab build-memory compare measure measure-pair judge report-md explain fix experiment html export-radar top dump mcp doctor help"
 
 # say which documented commands the installed command $1 (release $2) lacks,
 # and how to get them: a release older than the documentation
