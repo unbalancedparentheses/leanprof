@@ -170,9 +170,37 @@ Besides `trace.profiler`, `elab` turns on, for the files it elaborates:
 
 `--counts` is off by default because `diagnostics` slows elaboration down by
 up to 2× (it also changes the heartbeat counts, so compare reports made with
-the same options). If Lean fails on a file only with `diagnostics` on (Lean
-4.35 does on some nested inductive types), `elab` profiles that file again
-without it and says so.
+the same options). The counters are extra messages, so the counting run
+keeps them from failing a file that builds: it turns the package's
+`warningAsError` off (a warning they bring out stays a warning; with the
+driver, and with `lean` through a setup file of its own under
+`.lake/leanprof/setup`, since a setup file's options override `-D`), and with
+the driver `#guard_msgs` checks its command with `diagnostics` off (the
+counters would not match the expected messages). Warnings are therefore not
+counted as errors in a counting run, even with `warningAsError`. If Lean
+still fails on a file only with `diagnostics` on (Lean 4.34 and 4.35 do on
+some nested inductive types; with `lean` instead of the driver, so does
+`#guard_msgs`), `elab` profiles that file again without it.
+
+A file cannot turn the counters off: the driver keeps `diagnostics` on and
+`diagnostics.threshold` at 0 whatever the file sets (`set_option`, and
+`set_option ... in` before a command, term or tactic), except in the
+commands `#guard_msgs` checks, which run without them. With `lean`, a
+file's own `set_option` wins, and code other than `set_option` can change
+them under the driver too: such a file is profiled again without counts,
+and the reason names the option and the line. With `lean`, the file's
+`set_option`s are read by Lean's parser (the driver's `--set-options`);
+when they cannot all be read (no driver for that Lean, or a command that
+does not parse without elaborating the file), the file has no counts, and
+the reason says so.
+
+Counts that were asked for and are missing are never dropped silently: the
+text report ends with "no exact counts (--counts) for N of M files" and the
+reason for each group of files, and `elab.json` has the same in
+`counts_missing` (`reason`, `files`) and per file (`counts`,
+`counts_missing`). `--compact` and `--no-defs` record no counts at all, and
+say so. `compare` does not compare the counts of a declaration whose file
+has none in either report, and says why.
 
 Costs of different constants overlap (unfolding `f` can unfold `g`); a
 constant unfolded again inside its own unfolding is counted but not charged
@@ -305,7 +333,22 @@ term and tactic ranges; it has no repeated work and no definitions behind
 the work. It costs close to plain `lean` (see the
 [comparison](../case-studies/compile-time-vs-lean-source-profiler.md)), so
 it is the one to leave on, or to run on a large project first. It needs the
-driver (without one, `elab` makes a full profile and says so).
+driver (without one, `elab` makes a full profile and says so). Kernel work
+a term or tactic does itself (`decide +kernel`) is inside it, so `--compact`
+counts it as elaboration; a full profile counts it as kernel work.
+
+## Where the phases come from
+
+The elaboration, kernel, compiler and linter columns split each command's
+cost by the trace class of each part of its work: the self time of `Kernel`
+nodes is kernel work, of `Compiler` and `Compiler.*` nodes (and what runs
+under them, such as the `Meta.whnf` calls a compiler pass makes) compiler
+work, of `Elab.lint` nodes (and what runs under them) linter work, and the
+rest elaboration. Kernel work inside elaboration, such as `decide +kernel`
+evaluating in a tactic, is kernel work, so the kernel column of every file
+and declaration adds up to the `Kernel` row of "where compile time went"
+(the self time by operation kind). Work under the threshold counts in the
+node around it, in both views.
 
 ## Whole projects
 
@@ -354,10 +397,29 @@ trace in full). The numbers are in the
 
 ## Totals
 
-A file's total is the sum of its commands' traced time. Lean elaborates
-proofs in parallel, so this is more than the file's wall time (Batteries'
-`List/Lemmas.lean`: 16.4 s of elaboration in a 1.5 s run), and per
-declaration it is the time that declaration took, whichever thread ran it.
+A file's total is the sum of its commands' traced time, and each
+declaration's time is its own work. Lean elaborates proofs on worker
+threads, and a traced time is wall time, so in a parallel elaboration a
+declaration's time also counted the time it waited for a thread and shared
+the CPU with the others: on Batteries' `List/Lemmas.lean`, 16.4 s of
+"elaboration" in a 1.5 s run; in a file of 20 `decide +kernel` theorems,
+each showed the file's whole 38 s. So when it measures time, `elab`
+elaborates one declaration at a time (`Elab.async` off; `"sequential":
+true` in `elab.json`), as `build-memory --decls` does: each time is the
+wall time of that declaration's own work, the declarations add up to no
+more than the file's wall time, and a file takes as long as the sum of its
+declarations, longer than `lake build` takes on a large file. Heartbeats
+(`--heartbeats`) count allocations per thread, which waiting does not
+change: they keep Lean's parallel elaboration. A file cannot turn
+`Elab.async` back on: leanprof-elab-driver keeps it off whatever the file
+sets. With `lean` (no driver), a file's `set_option Elab.async true` wins:
+that file's times are then left out of the report (its declarations',
+its own, and from the report's total and operation kinds), the file says
+`"sequential": false` and why (`times_missing`), and so does the report:
+such a partial report is compared with none, by `compare`, `elab
+--since-last` or `leanprof html`.
+Reports from earlier versions measured times in parallel: `compare` and
+`elab --since-last` do not compare them with new ones, and say why.
 A command Lean expands into another (`theorem Foo.bar` into `namespace Foo
 theorem bar end`, `variable (x) in theorem t …` into `section variable (x)
 theorem t … end`, `set_option o v in …`) is traced twice, the outer
@@ -373,7 +435,11 @@ can fail only when profiled (that file's `pseudofunctor` does); `elab`
 prints each file's first error and says when it is a heartbeat limit.
 
 Each file's `wall_ns` in `elab.json` is the wall time of its driver (or
-`lean`) process, imports included.
+`lean`) process, imports included, in nanoseconds whatever the unit. The
+costs (`total`, `elab`, `kernel`, `compile`, `lint`) are in the report's
+`unit`: nanoseconds, or heartbeats with `--heartbeats` (version 3 of
+`elab.json` put heartbeats in fields named `*_ns`; leanprof reads such files
+under the new names, see the [reference](reference.md)).
 
 ## Heartbeats: exact compile cost
 

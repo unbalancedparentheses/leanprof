@@ -36,6 +36,8 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/leanprof-experiment.XXXXXX")
 cp -R "$root/Tests/Experiment/." "$work/"
 rm -rf "$work/.lake" "$work/result.txt"
 out=$(mktemp -d "${TMPDIR:-/tmp}/leanprof-experiment-out.XXXXXX")
+# removed when every check passed; kept (its path is printed) when one failed
+trap 'rc=$?; [ "$rc" = 0 ] && rm -rf "$work" "$out" ${fe:+"$fe"}' EXIT
 cd "$work"
 echo "fixture in $work"
 export GIT_AUTHOR_NAME=leanprof-test GIT_AUTHOR_EMAIL=test@example.invalid

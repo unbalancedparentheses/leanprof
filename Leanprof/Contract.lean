@@ -32,6 +32,61 @@ def withSchema (name : String) (j : Json) (version : Nat := 1) : Json :=
   | .obj _ => j.setObjVal! "schema" (schema name version)
   | _ => j
 
+/-! ## Elab reports: costs in the report's unit
+
+`leanprof elab` measures in nanoseconds, or with `--heartbeats` in heartbeats
+(`unit`). Version 3 of its report named every cost `*_ns` whatever the unit,
+so that with `--heartbeats` `wall_ns` held 17,233,861,501 heartbeats. Version
+4 (schema version 2) names them without a unit: `total` (the report's, and
+each declaration's and file's), `elab`, `kernel`, `compile`, `lint`; a file's
+`wall_ns` is still the wall-clock time of its Lean process, in nanoseconds,
+and `two_pass`'s `pass1_ns` and `pass2_ns` the wall-clock time of each pass.
+Readers take a report through `upgradeReport`, which reads version 3 too. -/
+
+/-- The elab report's `version` (and its schema's: `elabSchemaVersion`). -/
+def elabReportVersion : Nat := 4
+def elabSchemaVersion : Nat := 2
+
+/-- The costs of a declaration (`scopes`) and of a file (`files`): version 3's
+names, and version 4's. -/
+def elabCostFields : List (String × String) :=
+  [("total_ns", "total"), ("elab_ns", "elab"), ("kernel_ns", "kernel"), ("compile_ns", "compile"), ("lint_ns", "lint")]
+
+/-- `j` with key `old` renamed to `new` (an object without `old` is left as it is). -/
+def renameKey (j : Json) (old new : String) : Json :=
+  match j, j.getObjVal? old with
+  | .obj kvs, .ok v => (Json.obj (kvs.erase old)).setObjVal! new v
+  | _, _ => j
+
+/-- A report as readers expect it: an elab report of version 3 renamed to
+version 4's fields; a version this leanprof does not know is an error that
+says what to do. Other reports are returned as they are. -/
+def upgradeReport (j : Json) : Except String Json := do
+  unless (j.getObjValAs? Bool "elab").toOption == some true do return j
+  let v := (j.getObjValAs? Nat "version").toOption.getD 0
+  if v == elabReportVersion then return j
+  if v > elabReportVersion then
+    throw s!"elab report version {v} is newer than this leanprof reads ({elabReportVersion}): update leanprof"
+  if v != 3 then
+    throw s!"elab report version {v} is not one this leanprof reads (3 and {elabReportVersion}): profile again with `leanprof elab`"
+  let costs (x : Json) : Json := elabCostFields.foldl (fun x (o, n) => renameKey x o n) x
+  let each (k : String) (x : Json) : Json := match x.getObjVal? k with
+    | .ok (.arr xs) => x.setObjVal! k (.arr (xs.map costs))
+    | _ => x
+  -- version 3's top-level `wall_ns` was the report's total, not a wall time
+  let j := each "files" (each "scopes" (renameKey j "wall_ns" "total"))
+  -- `--two-pass`'s ranking named its costs `total_ns` too
+  let j := match j.getObjVal? "two_pass" with
+    | .ok tp => j.setObjVal! "two_pass" (each "pass1_ranking" tp)
+    | _ => j
+  return (j.setObjVal! "version" (toJson elabReportVersion)).setObjVal! "schema" (schema "elab" elabSchemaVersion)
+
+/-- Read a report (`run`, `sample`, `elab`, ...) from `path`, in the layout readers expect
+(`upgradeReport`). -/
+def readReport (path : System.FilePath) : IO Json := do
+  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile path) |>.mapError (s!"{path}: " ++ ·))
+  IO.ofExcept (upgradeReport j |>.mapError (s!"{path}: " ++ ·))
+
 /-- What a verdict means, beyond KEEP or DISCARD.
 
 * `improved`: something got better beyond noise and nothing got worse (KEEP);
@@ -219,9 +274,11 @@ def platform : Json :=
   Json.mkObj [("target", Json.str System.Platform.target),
     ("os", Json.str (if System.Platform.isOSX then "macos" else if System.Platform.isWindows then "windows" else "linux"))]
 
-/-- The workload: the executable (and its binary's hash, when given), the
-arguments and their hash, and each argument that names a file with that
-file's hash (the program's inputs). -/
+/-- The workload: the executable (and, when given, the binary that ran and its
+hash), the arguments and their hash, and each argument that names a file with
+that file's hash (the program's inputs). The binary is relative to the current
+directory when it is under it (`run`'s instrumented build, in
+`.lake/leanprof/build`), so a report names no home directory for it. -/
 def workload (exe : String) (args : Array String) (binary : Option System.FilePath := none) : IO Json := do
   let mut inputs : Array Json := #[]
   for a in args.toList.take 64 do
@@ -231,9 +288,12 @@ def workload (exe : String) (args : Array String) (binary : Option System.FilePa
   let bin ← match binary with
     | some b => pure ((← hashFile b).map Json.str |>.getD Json.null)
     | none => pure Json.null
-  return Json.mkObj [("executable", Json.str exe), ("args", toJson args),
-    ("args_hash", Json.str (fnv1a ("\x00".intercalate args.toList).toUTF8)), ("binary_hash", bin),
-    ("inputs", Json.arr inputs)]
+  let cwd := (← IO.currentDir).toString
+  let shown (b : System.FilePath) : String :=
+    if b.toString.startsWith (cwd ++ "/") then (b.toString.drop (cwd.length + 1)).toString else b.toString
+  return Json.mkObj ([("executable", Json.str exe)] ++ (binary.map fun b => ("binary", Json.str (shown b))).toList ++
+    [("args", toJson args), ("args_hash", Json.str (fnv1a ("\x00".intercalate args.toList).toUTF8)), ("binary_hash", bin),
+    ("inputs", Json.arr inputs)])
 
 /-- The provenance of a document made now, in the current directory. -/
 def provenance (work : Json) (build : Json) : IO Json := do

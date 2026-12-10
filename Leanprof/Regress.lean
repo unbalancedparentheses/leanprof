@@ -30,6 +30,33 @@ def jnum (j : Json) (k : String) : Float :=
   | .ok (.num n) => n.toFloat
   | _ => 0
 def jarr (j : Json) (k : String) : Array Json := (j.getObjVal? k >>= Json.getArr?).toOption.getD #[]
+
+/-- How an `elab` report's costs were measured: `heartbeats` (whatever the order Lean
+elaborated in: waiting for a thread does not change them); `time, one declaration at a
+time` (`sequential`: each declaration's time is its own work); `time, partial` (a time
+profile some of whose files turned `Elab.async` back on: their times include waiting for a
+worker thread, so they are left out, `times_missing`, and the report's totals and operation
+kinds cover the other files only); or `time, declarations in parallel` (Lean's parallel
+elaboration: a declaration's time includes waiting for a worker thread and sharing the CPU
+with others, which is how every time profile was made before `sequential` was recorded). -/
+def elabMeasurement (j : Json) : String :=
+  if jstr j "unit" == "heartbeats" then "heartbeats"
+  else if (j.getObjValAs? Bool "sequential").toOption.getD false then "time, one declaration at a time"
+  else if !(jarr j "times_missing").isEmpty then "time, partial (some files' times left out)"
+  else "time, declarations in parallel"
+
+/-- Why the costs of two `elab` reports cannot be put side by side, or none: they were
+measured differently (`elabMeasurement`; a time profile made in parallel is several times
+one made a declaration at a time, on the same code), or one leaves some files' times out
+(its totals and operation kinds are of the other files, and which files are left out
+depends on the run). -/
+def elabIncomparable (b n : Json) : Option String :=
+  let mb := elabMeasurement b
+  let mn := elabMeasurement n
+  if mb != mn then some s!"the reports were measured differently ({mb} vs {mn}): their costs cannot be compared"
+  else if !(jarr b "times_missing").isEmpty || !(jarr n "times_missing").isEmpty then
+    some s!"the reports leave some files' times out ({mb}): their costs cannot be compared"
+  else none
 def jnat (j : Json) (k : String) : Nat := (jnum j k).toUInt64.toNat
 
 /-- How many entries `elab` keeps per line in `causes`, and in `repeated` and per
@@ -58,6 +85,9 @@ structure Decl where
   countsCut : Std.HashSet String := {}
   /-- the report records causes per declaration (made by this version of `elab`) -/
   recorded : Bool := false
+  /-- why the report has no exact counts for this declaration's file (`--counts` asked for,
+  `files[].counts_missing`), or "" -/
+  countsMissing : String := ""
   deriving Inhabited
 
 /-- What an `elab` report says about how it was made. -/
@@ -74,13 +104,17 @@ def scopeKey (s : Json) : String :=
 
 def loadElab (j : Json) : ElabInfo := Id.run do
   let mut decls : Std.HashMap String Decl := {}
+  let uncounted : Std.HashMap String String := (jarr j "files").foldl (init := {}) fun m f =>
+    if (jstr f "counts_missing").isEmpty then m else m.insert (jstr f "file") (jstr f "counts_missing")
   for s in jarr j "scopes" do
     let k := scopeKey s
     let mut d := decls.getD k {}
-    if d.pos.isEmpty then d := { d with pos := jstr s "pos" }
-    d := { d with total := d.total + jnum s "total_ns",
-                  parts := #[d.parts[0]! + jnum s "elab_ns", d.parts[1]! + jnum s "kernel_ns",
-                             d.parts[2]! + jnum s "compile_ns", d.parts[3]! + jnum s "lint_ns"] }
+    if d.pos.isEmpty then
+      let file := String.intercalate ":" ((jstr s "pos").splitOn ":").dropLast
+      d := { d with pos := jstr s "pos", countsMissing := uncounted.getD file "" }
+    d := { d with total := d.total + jnum s "total",
+                  parts := #[d.parts[0]! + jnum s "elab", d.parts[1]! + jnum s "kernel",
+                             d.parts[2]! + jnum s "compile", d.parts[3]! + jnum s "lint"] }
     if (s.getObjVal? "causes").toOption.isSome then d := { d with recorded := true }
     let cs := jarr s "causes"
     if cs.size ≥ causeLimit then d := { d with causesCut := true }
@@ -297,7 +331,9 @@ def explainDecl (bi ni : ElabInfo) (key : String) (b n : Decl) : Explanation := 
   -- cause would look new
   let both := b.recorded && n.recorded
   let work := if both then work.qsort Row.before else #[]
-  let counts := if !both then #[] else diffRows (·.1) (·.2) (countMap b) (countMap n)
+  -- counts compare only where both reports have them for this declaration's file
+  let counted := bi.counts && ni.counts && b.countsMissing.isEmpty && n.countsMissing.isEmpty
+  let counts := if !both || !counted then #[] else diffRows (·.1) (·.2) (countMap b) (countMap n)
     (fun k => b.countsCut.contains k.1) (fun k => n.countsCut.contains k.1)
   -- what the elaborator chose to do (theorems grind instantiated, simp lemmas, instances)
   -- before what it led to (definitions unfolded, by the kernel last): a kernel count is
@@ -332,6 +368,9 @@ def explainDecl (bi ni : ElabInfo) (key : String) (b n : Decl) : Explanation := 
         "so they need not add up to the change")
   if b.recorded && n.recorded && !(bi.counts && ni.counts) then
     notes := notes.push "exact unfold, instance and simp-lemma counts need `leanprof elab --counts` on both commits"
+  else if b.recorded && n.recorded && !counted then
+    let (side, why) := if !b.countsMissing.isEmpty then ("base", b.countsMissing) else ("head", n.countsMissing)
+    notes := notes.push s!"no exact counts compared: the {side} report has none for this file ({why})"
   if bi.threshold != ni.threshold then
     notes := notes.push s!"the reports were made with different thresholds ({bi.threshold} and {ni.threshold} heartbeats): what is recorded differs"
   -- declared in the profiled files: their declarations' names (keys are `File.lean name`)

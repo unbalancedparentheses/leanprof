@@ -125,12 +125,19 @@ def showReport (path : String) (file : String) (fm : FileMap) : CommandElabM (Ar
   let compile := flag "elab"
   let heartbeats := str j "unit" == "heartbeats"
   let amount (x : Float) := if heartbeats then s!"{fmt1 (x / 1000)} kHB" else fmtNs x
+  -- an `elab` report's costs: `total`, `elab`, ... (version 4, in the report's `unit`);
+  -- version 3 named them `total_ns`, `elab_ns`, ... whatever the unit. (`Contract.upgradeReport`
+  -- does this for the CLI; the library builds on older Lean than the CLI and reads both itself.)
+  let version := num j "version"
+  if compile && version > 4 then
+    throwError "leanprof: {path} is an elab report of version {version.toUInt64}, newer than this leanprof reads (4): update leanprof"
+  let cost (r : Json) (k : String) := num r (if version >= 4 then k else k ++ "_ns")
   let mut lines : Array String := #[]
   -- many entries can share a line (a function and its specializations): keep the largest
   let mut best : Std.HashMap Nat (Float × String × String) := {}
   for s in arr j "scopes" do
     let some line := lineIn file (str s "pos") | continue
-    let total := num s "total_ns"
+    let total := if compile then cost s "total" else num s "total_ns"
     let calls := (num s "calls").toUInt64.toNat
     let pct := if wall > 0 then total / wall * 100 else 0
     let near := (s.getObjVal? "near_probe_cost").toOption == some (.bool true)
@@ -149,8 +156,8 @@ def showReport (path : String) (file : String) (fm : FileMap) : CommandElabM (Ar
           s!"\n  {amount (num u "amount")} {unfoldVerb (str u "kind")} `{str u "name"}`" ++
             (if w.isEmpty then "" else s!" ({w})") ++
             (if sites > 1 then s!", reached from {sites} call sites" else "")
-        s!"compile cost: elaboration {amount (num s "elab_ns")}, kernel {amount (num s "kernel_ns")}, " ++
-          s!"compiler {amount (num s "compile_ns")}, linters {amount (num s "lint_ns")}" ++
+        s!"compile cost: elaboration {amount (cost s "elab")}, kernel {amount (cost s "kernel")}, " ++
+          s!"compiler {amount (cost s "compile")}, linters {amount (cost s "lint")}" ++
           (if ops.isEmpty then "" else "\ncostliest operations:" ++ String.join ops) ++
           (if defs.isEmpty then "" else "\ndefinitions behind it:" ++ String.join defs)
       else if sampled then s!"{str s "name"}: {fmtNs total} CPU inclusive, {fmtNs (num s "self_ns")} self (sampled)"
@@ -233,6 +240,11 @@ def showStatic (path : String) (file : String) (fm : FileMap) : CommandElabM (Ar
     let (label, seen) := match str rt "status" with
       | "confirmed" => (s!"⚠ likely copy: {n} copies in the last run",
           s!"confirmed by the last run: {n} copies, {fmtBytes (num rt "bytes")} in this function")
+      | "inherited" =>
+        let i := (rt.getObjVal? "inherited").toOption.getD Json.null
+        (s!"⚠ likely copy: {(num i "copies").toUInt64} copies in {str i "function"} in the last run",
+          s!"inherited: the last run counted {(num i "copies").toUInt64} copies, {fmtBytes (num i "bytes")}, in " ++
+            s!"{str i "function"}, the function with the update, and none in this one")
       | "never-ran" => ("⚠ likely copy (never ran)", "the last run (with --auto) never ran this function")
       | "ran-no-copies" => ("⚠ likely copy (ran, none counted)", "the last run ran this function and counted no copies")
       | _ => ("⚠ likely copy", "")

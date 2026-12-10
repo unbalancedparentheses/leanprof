@@ -14,14 +14,15 @@ import LeanprofHtml
 import LeanprofLive
 import LeanprofElab
 import Leanprof.BuildMem
+import LeanprofLakeBuilds
 import Leanprof.Interop
 
 /-!
 # `lake exe leanprof`
 
 * `run`: build an executable with leanprof's compiler wrapper (copy shims
-  everywhere, optionally every function timed), run it, and remove the
-  instrumented objects again so a later plain `lake build` does not reuse them.
+  everywhere, optionally every function timed) in leanprof's own build tree,
+  and run it; the project's builds are only read.
 * `sample`: build normally and run under samply (no instrumentation), then
   report CPU time per Lean declaration with source positions, and rewrite
   samply's symbols so `samply load` shows Lean names.
@@ -42,7 +43,7 @@ open Leanprof.Regress (mdCode mdProse htmlCode whatLabel fmtKHB fmtSigned rowSid
 
 /-- One line per command, then its options and what it does. -/
 def commands : List (String × String × String) := [
-  ("run", "[--auto | --auto-all] [--time-tiny] [--retime] [--allocs] [--counters] [--frees] [--retained] [--core] [--all-copies] [--no-deps] [--trace FILE] [--json FILE] [--keep] [--cwd DIR] EXE [-- ARGS...]",
+  ("run", "[--auto | --auto-all] [--time-tiny] [--retime] [--allocs] [--counters] [--frees] [--retained] [--core] [--all-copies] [--no-deps] [--trace FILE] [--json FILE] [--cwd DIR] EXE [-- ARGS...]",
     "Build EXE with probes (copies of shared values, tasks, blocking waits; --auto: every function's\n" ++
     "time, except functions too small to time, which --time-tiny includes; --allocs: allocations; --counters: failed constructor reuse and closure applications;\n" ++
     "--frees: freeing pauses and atomic decrements; --retained: live objects by allocation site at the\n" ++
@@ -51,17 +52,20 @@ def commands : List (String × String × String) := [
     ".lake/leanprof/report.json, the last report (what explain, html and #leanprof read; --json FILE,\n" ++
     "or --out FILE, also saves it to FILE). Memory (peak, per scope) is always sampled.\n" ++
     "Works in any Lake project: leanprof's runtime is compiled for the project's Lean version.\n" ++
-    "Dependencies are rebuilt with the probes too (their normal build is put back afterwards, so\n" ++
-    "nothing is recompiled after); --no-deps rebuilds only this package (faster with large ones).\n" ++
+    "Dependencies are rebuilt with the probes too; --no-deps rebuilds only this package (faster with\n" ++
+    "large ones). The build happens in leanprof's own tree, .lake/leanprof/build, from a copy of the\n" ++
+    "project's: the project's build directories are only read, never changed, and the tree is kept, so\n" ++
+    "a run with the same flags recompiles only what changed.\n" ++
     "--core also sees copies, tasks (and with --allocs, allocations) inside Lean's precompiled\n" ++
     "libraries, by linking against copies rewritten with llvm-objcopy (cached in .lake/leanprof/core).\n" ++
     "--all-copies lists copies of constants and of empty or tiny values row by row (summarized\n" ++
-    "by default). --trace FILE also writes a Perfetto timeline; --keep keeps the instrumented build;\n" ++
+    "by default). --trace FILE also writes a Perfetto timeline. --keep is accepted and changes nothing\n" ++
+    "(the instrumented executable always stays, in .lake/leanprof/build).\n" ++
     "--cwd DIR runs EXE in DIR (for programs that read the current directory).\n" ++
     "--retime: when `profile!` scopes on pure terms turned out too small to time (their probes change\n" ++
     "the code of the scopes that call them), build and run again with those scopes compiled out: the\n" ++
     "second report times their callers without them; their calls and estimated times are the first run's."),
-  ("stat", "[--auto | --auto-all] [--time-tiny] [--no-allocs] [--no-frees] [--no-deps] [--trace FILE] [--json FILE] [--keep] [--cwd DIR] EXE [-- ARGS...]",
+  ("stat", "[--auto | --auto-all] [--time-tiny] [--no-allocs] [--no-frees] [--no-deps] [--trace FILE] [--json FILE] [--cwd DIR] EXE [-- ARGS...]",
     "Build EXE with probes, run it and print a one-screen summary: wall and CPU time, peak memory,\n" ++
     "allocations, copies, frees, tasks and the top 3 scopes. Allocations and frees are counted\n" ++
     "unless turned off (they slow the program down); --auto times every function."),
@@ -152,11 +156,14 @@ def commands : List (String × String × String) := [
     "with pass/fail per exact metric, and why each regressed declaration or copy site got worse (as\n" ++
     "`compare`). At most N characters (default 60000, under GitHub's comment limit).\n" ++
     "--max-heartbeats N lists every declaration of the head above N thousand heartbeats (maxHeartbeats' unit).\n" ++
-    "Exit 1 if a metric named by --fail-on (default: copies) regressed, or a declaration is above --max-heartbeats."),
+    "Exit 1 if a metric named by --fail-on (default: copies) regressed, or a declaration is above --max-heartbeats;\n" ++
+    "else 2 if the elab reports were measured differently (heartbeats and time, parallel and sequential times, or a\n" ++
+    "profile leaving some files' times out), which `compare` and `html` refuse too: the summary says why."),
   ("explain", "[--report FILE | --elab] [--out FILE] [--top N] [--all] [--json] [--why EXE [-- ARGS...]] | --static [MODULE...] [--deps] [--no-build] [--ir-dir DIR [--src-dir DIR]] [--all] [--report FILE | --no-report] [--out FILE] [--json]",
     "For each copy of a shared value in the last report, say where the second reference comes from,\n" ++
-    "read from the compiler's IR (.lake/build/ir/*.c), with source lines and, when the cause is\n" ++
-    "recognised, the fix as Lean code with the program's own names. --json prints the ranked findings\n" ++
+    "read from the compiler's IR (the C of the profiled build, in .lake/leanprof/build, else\n" ++
+    ".lake/build/ir), with source lines and, when the cause is recognised, the fix as Lean code\n" ++
+    "with the program's own names. --json prints the ranked findings\n" ++
     "(cause, location, fix and fix code, cost) for agents. --why EXE first reruns EXE recording where\n" ++
     "each copied value became shared. Writes .lake/leanprof/explain.json (or --out FILE) for\n" ++
     "#leanprof hovers. On an elab report (--elab: .lake/leanprof/elab.json), why the costliest declarations are\n" ++
@@ -382,21 +389,11 @@ def packageRoot : IO FilePath := do
   | some root => return root
   | none => throw <| IO.userError s!"cannot locate leanprof's package from {app}"
 
-/-- Delete compiled C objects (`*.c.o*`) under `dir`; returns how many. -/
-partial def removeObjects (dir : FilePath) : IO Nat := do
-  unless ← dir.isDir do return 0
-  let mut n := 0
-  for e in ← dir.readDir do
-    if ← e.path.isDir then
-      n := n + (← removeObjects e.path)
-    else if (e.fileName.splitOn ".c.o").length > 1 then
-      IO.FS.removeFile e.path
-      n := n + 1
-  return n
-
-/-- The directories of the workspace's packages: the root, and with `deps`
-each dependency from `lake-manifest.json` (git packages under its
-`packagesDir`, path packages where they are). -/
+/-- The directories of the workspace's packages listed in `lake-manifest.json`
+(the root, and with `deps` each dependency: git packages under its
+`packagesDir`, path packages where they are). Only for the stashes of
+leanprof 0.1.0, which kept them in each package (`legacyStashDir`); where a
+package builds is `workspaceBuilds`. -/
 def workspacePackages (deps : Bool := true) : IO (Array FilePath) := do
   let mut dirs : Array FilePath := #["."]
   unless deps do return dirs
@@ -414,51 +411,255 @@ def workspacePackages (deps : Bool := true) : IO (Array FilePath) := do
     if ← dir.isDir then dirs := dirs.push dir
   return dirs
 
-/-- Where a package's normal objects wait while an instrumented build uses
-its `.lake/build/ir`. -/
-def stashDir (pkg : FilePath) : FilePath := pkg / ".lake" / "leanprof" / "normal-objects"
+open Leanprof.LakeBuilds (PackageBuild)
 
-/-- Move compiled C objects (`*.c.o*`, with Lake's trace files) from `src`
-to the same place under `dst`; returns how many. -/
-partial def moveObjects (src dst : FilePath) : IO Nat := do
-  unless ← src.isDir do return 0
-  let mut n := 0
-  for e in ← src.readDir do
-    if ← e.path.isDir then
-      n := n + (← moveObjects e.path (dst / e.fileName))
-    else if (e.fileName.splitOn ".c.o").length > 1 then
-      IO.FS.createDirAll dst
-      IO.FS.rename e.path (dst / e.fileName)
-      n := n + 1
-  return n
+initialize buildsMemo : IO.Ref (Option (FilePath × Array PackageBuild)) ← IO.mkRef none
+initialize sysrootMemo : IO.Ref (Option (FilePath × FilePath)) ← IO.mkRef none
 
-/-- Put back the normal objects of every package a previous instrumented
-build set aside (none if there was none): the instrumented ones go. Run
-after profiling, and before, in case a run was interrupted or used `--keep`. -/
-def restoreObjects : IO Unit := do
+/-- The project's Lean (its sysroot), as `lake env` names it. `lake env` first
+resolves the dependencies Lake has not downloaded yet (a fresh clone, no
+manifest), with their output visible, so that every package is known before
+anything is built. Asked once per directory and process. -/
+def projectSysroot : IO FilePath := do
+  let cwd ← IO.currentDir
+  if let some (d, s) ← sysrootMemo.get then
+    if d == cwd then return s
+  let child ← IO.Process.spawn {
+    cmd := "lake", args := #["env", "printenv", "LEAN_SYSROOT"], env := #[("LEAN_PATH", none)]
+    stdin := .null, stdout := .piped, stderr := .inherit }
+  let out ← child.stdout.readToEnd
+  let rc ← child.wait
+  if rc != 0 then
+    throw <| IO.userError s!"`lake env` failed (exit code {rc}): leanprof asks the project's Lake where each package builds"
+  let sysroot := out.trimAscii.toString
+  if sysroot.isEmpty then throw <| IO.userError "`lake env` names no Lean (LEAN_SYSROOT)"
+  sysrootMemo.set (some (cwd, sysroot))
+  return sysroot
+
+/-- The build directory of each package of the workspace (`deps := false`:
+the root's only), root first, as the project's Lake reports it
+(`Leanprof.LakeBuilds.query`): a package's `buildDir` may be configured, and
+so may the directories under it. Asked once per directory and process. -/
+def workspaceBuilds (deps : Bool := true) : IO (Array PackageBuild) := do
+  let cwd ← IO.currentDir
+  if let some (d, bs) ← buildsMemo.get then
+    if d == cwd then return if deps then bs else bs.filter (·.root)
+  let bs ← Leanprof.LakeBuilds.query (← projectSysroot)
+  buildsMemo.set (some (cwd, bs))
+  return if deps then bs else bs.filter (·.root)
+
+/-- Whether the workspace has a package named `leanprof` (the root, a git or a
+path dependency): the program's build then links leanprof's runtime from it. -/
+def dependsOnLeanprof : IO Bool := return (← workspaceBuilds).any (·.name == "leanprof")
+
+/-- leanprof's files in the project (`.lake/leanprof`, absolute): what scans of
+a build directory skip, in case one contains it (`buildDir = ".lake"`). -/
+def stateDir : IO FilePath := return (← IO.currentDir) / ".lake" / "leanprof"
+
+/-- Whether `p` is `dir` or inside it; never for an empty `dir`. -/
+def isUnder (p dir : FilePath) : Bool :=
+  !dir.toString.isEmpty && (p == dir || p.toString.startsWith (dir.toString ++ "/"))
+
+/-- What a scan of the build directory `dir` leaves alone: leanprof's files
+(`stateDir`) and the build directory of every other package of `dirs` inside
+it (a path dependency at `bld/dep` of a root building in `bld`): each package's
+build is scanned, and copied into leanprof's (`syncOwnBuild`), once, as its own. -/
+def scanSkips (dir : FilePath) (dirs : Array FilePath) : IO (Array FilePath) :=
+  return #[← stateDir] ++ dirs.filter fun d => d != dir && isUnder d dir
+
+/-- Whether `p` is under one of `skip`. -/
+def isSkipped (p : FilePath) (skip : Array FilePath) : Bool := skip.any (isUnder p ·)
+
+/-- Whether a file of a build is a compiled C object (`*.c.o*`), or Lake's
+record of one (`.trace`, `.hash`). -/
+def isObjectFile (name : String) : Bool := (name.splitOn ".c.o").length > 1
+
+/-- The executable Lake builds for `exe` in the project itself: in the root
+package's binary directory, as Lake reports it (`workspaceBuilds`). What
+`sample` profiles; an instrumented build's is `instrumentedExe`. -/
+def exePath (exe : String) : IO FilePath := do
+  let some r := (← workspaceBuilds false)[0]? | throw <| IO.userError "`lake env` names no root package"
+  return r.bin / exe
+
+/-! ### Builds left by leanprof before 0.2.0
+
+An instrumented build of leanprof up to 0.1.0, and of the development versions
+before 0.2.0, happened in the project's own build directories: it set aside
+each package's normal objects (and 0.1.0 the project's executable), let Lake
+compile instrumented ones in their place, and put the normal ones back
+afterwards. An interrupted run could leave them aside. leanprof no longer
+builds there (`syncOwnBuild`).
+
+No such version recorded what it compiled in a build, nor a hash of it: what
+is in a build directory now may be what it compiled, or what a later plain
+`lake build` did. So `doctor` deletes and replaces nothing in a build: it puts
+back a file set aside only where its place is empty, drops the copy set aside
+when its place holds the same bytes, and reports every other place, with the
+copy set aside left as it is (`putBackLegacy`). Nothing in a build is ever
+judged by its name or its contents. -/
+
+/-- Where leanprof 0.1.0 kept a package's normal objects during an instrumented
+build (taken from, and put back in, `.lake/build/ir`). -/
+def legacyStashDir (pkg : FilePath) : FilePath := pkg / ".lake" / "leanprof" / "normal-objects"
+
+/-- Where development versions before 0.2.0 kept them: `builds/N/`, with
+`build-dir` naming the package's build directory and `objects/` its normal
+objects, at their places under it (other files there, `incomplete`, `cleared`,
+`kept`, are no longer read). -/
+def buildsDir : IO FilePath := return (← stateDir) / "builds"
+
+/-- Whether `e` is EXDEV (a rename across filesystems). -/
+def isCrossDevice : IO.Error → Bool
+  | .unsupportedOperation 18 _ => true
+  | _ => false
+
+/-- Move the file `src` to `dst`, replacing it: a rename, or across filesystems
+(a dependency elsewhere than the project, EXDEV) a copy with its times
+(`cp -p`, Lake may compare them) to a temporary file next to `dst`, compared
+with `src` byte for byte, renamed to `dst`; only then is `src` removed. Either
+way, `src` is gone only once `dst` holds it. -/
+def moveFile (src dst : FilePath) : IO Unit := do
+  try IO.FS.rename src dst
+  catch e =>
+    unless isCrossDevice e do throw e
+    -- no `.c.o` in its name: no scan takes it for an object
+    let tmp := (dst.parent.getD ".") / ".leanprof-copy"
+    let cp ← IO.Process.output { cmd := "cp", args := #["-p", src.toString, tmp.toString], stdin := .null }
+    let same ← if cp.exitCode != 0 then pure false else
+      try pure ((← IO.FS.readBinFile src) == (← IO.FS.readBinFile tmp)) catch _ => pure false
+    unless same do
+      try IO.FS.removeFile tmp catch _ => pure ()
+      throw <| IO.userError s!"cannot move {src} to {dst} (another filesystem, and copying failed): {cp.stderr.trimAscii}"
+    IO.FS.rename tmp dst
+    IO.FS.removeFile src
+
+/-- Write `text` to `path` whole or not at all: to a temporary file, then a rename. -/
+def writeFileAtomic (path : FilePath) (text : String) : IO Unit := do
+  let tmp := path.toString ++ ".tmp"
+  IO.FS.writeFile tmp text
+  IO.FS.rename tmp path
+
+/-- Lake's artifact cache for instrumented builds of development versions
+before 0.2.0 (now in leanprof's build tree, `ownCacheDir`). -/
+def legacyInstrumentedCache : IO FilePath := return (← stateDir) / "lake-cache"
+
+/-- The stashes an older leanprof left (`legacyStashDir` of each package,
+`buildsDir`), each with the build directory its objects come from. -/
+def legacyStashes : IO (Array (FilePath × FilePath)) := do
+  let mut out := #[]
   for pkg in ← workspacePackages do
-    let stash := stashDir pkg
-    unless ← stash.isDir do continue
-    discard <| removeObjects (pkg / ".lake" / "build" / "ir")
-    discard <| moveObjects stash (pkg / ".lake" / "build" / "ir")
-    IO.FS.removeDirAll stash
+    let stash := legacyStashDir pkg
+    if ← stash.isDir then out := out.push (stash, pkg / ".lake" / "build" / "ir")
+  let builds ← buildsDir
+  if ← builds.isDir then
+    -- in the order they were made
+    let es := (← builds.readDir).qsort fun a b =>
+      let (x, y) := (a.fileName.toNat?.getD 0, b.fileName.toNat?.getD 0)
+      x < y || (x == y && a.fileName < b.fileName)
+    for e in es do
+      let rec_ := e.path / "build-dir"
+      if ← rec_.pathExists then
+        out := out.push (e.path / "objects", ⟨(← IO.FS.readFile rec_).trimAscii.toString⟩)
+  return out
 
-/-- Set aside the compiled objects of the root package and, with `deps`, of
-every dependency, so Lake recompiles them through the wrapper (it does not
-notice a new `LEAN_CC`) and `restoreObjects` can put the normal build back
-without recompiling. Returns how many objects and packages. -/
-def stashObjects (deps : Bool) : IO (Nat × Nat) := do
-  restoreObjects
-  let mut n := 0
-  let mut pkgs := 0
-  for pkg in ← workspacePackages deps do
-    -- the stash marks the package even when empty: what is built in it now
-    -- is instrumented and goes afterwards
-    IO.FS.createDirAll (stashDir pkg)
-    let moved ← moveObjects (pkg / ".lake" / "build" / "ir") (stashDir pkg)
-    n := n + moved
-    if moved > 0 then pkgs := pkgs + 1
-  return (n, pkgs)
+/-- Where leanprof 0.1.0 kept the project's executable (and Lake's records of
+it) during an instrumented build, taken from its `.lake/build/bin`. -/
+def savedDir : FilePath := (".lake" : FilePath) / "leanprof" / "saved"
+
+/-- Whether an older leanprof left anything aside (`legacyStashes`, or an
+executable in `savedDir`). -/
+def legacyLeft : IO Bool := do
+  return !(← legacyStashes).isEmpty || (← (← buildsDir).isDir) || (← savedDir.isDir)
+
+/-- `p` relative to the current directory when inside it (`.` for itself). -/
+def shownPath (p : FilePath) : IO String := do
+  let cwd ← IO.currentDir
+  if p == cwd then return "."
+  if isUnder p cwd then return (p.toString.drop (cwd.toString.length + 1)).toString
+  return p.toString
+
+/-- What `putBackLegacy` did and left. -/
+structure LegacyOutcome where
+  /-- files set aside put back in their empty places -/
+  putBack : Nat := 0
+  /-- copies set aside dropped: their place holds the same bytes -/
+  same : Nat := 0
+  /-- places holding something else than the copy set aside (place, copy):
+  both left as they are -/
+  differ : Array (FilePath × FilePath) := #[]
+  /-- the build directories an older leanprof built in: what it compiled
+  where there was no normal file is in no record -/
+  builds : Array FilePath := #[]
+  /-- the stashes still holding something (`differ`'s copies) -/
+  stashesLeft : Array FilePath := #[]
+  deriving Inhabited
+
+/-- What is at `p`, not following a symbolic link (`none`: nothing). -/
+def entryType (p : FilePath) : IO (Option IO.FS.FileType) :=
+  try return some (← p.symlinkMetadata).type catch _ => return none
+
+/-- Whether the files `a` and `b` hold the same bytes. -/
+def sameBytes (a b : FilePath) : IO Bool := do
+  if (← a.metadata).byteSize != (← b.metadata).byteSize then return false
+  return (← IO.FS.readBinFile a) == (← IO.FS.readBinFile b)
+
+/-- Every file under `stash` back to the same place under `dir`, where that
+place is empty (`moveFile`); dropped where it is a file with the same bytes;
+left where there is anything else (`LegacyOutcome.differ`): a link, even a
+broken one, counts as something. Directories of `stash` left empty go. -/
+partial def putBackTree (stash dir : FilePath) (acc : LegacyOutcome) : IO LegacyOutcome := do
+  unless ← stash.isDir do return acc
+  let mut acc := acc
+  for e in ← stash.readDir do
+    let dst := dir / e.fileName
+    if ← e.path.isDir then
+      acc ← putBackTree e.path dst acc
+      continue
+    match ← entryType dst with
+    | none =>
+      IO.FS.createDirAll dir
+      moveFile e.path dst
+      acc := { acc with putBack := acc.putBack + 1 }
+    | some .file =>
+      if ← sameBytes e.path dst then
+        IO.FS.removeFile e.path
+        acc := { acc with same := acc.same + 1 }
+      else acc := { acc with differ := acc.differ.push (dst, e.path) }
+    | some _ => acc := { acc with differ := acc.differ.push (dst, e.path) }
+  if (← stash.readDir).isEmpty then IO.FS.removeDir stash
+  return acc
+
+/-- Put back what an older leanprof set aside, as far as that deletes and
+replaces nothing in a build (`putBackTree`): each stash (`legacyStashes`)
+and 0.1.0's executable (`savedDir`). A record of `buildsDir` goes once its
+objects are all back, and Lake's artifact cache for its instrumented builds
+(`legacyInstrumentedCache`, leanprof's own) goes. Running it again after an
+interruption, or with two stashes of the same build directory, loses
+nothing. -/
+def putBackLegacy : IO LegacyOutcome := do
+  let mut acc : LegacyOutcome := {}
+  let cwd ← IO.currentDir
+  -- absolute, without `.` components: as reported, and compared
+  let abs (p : FilePath) : FilePath := Leanprof.LakeBuilds.normalize (if p.isAbsolute then p else cwd / p)
+  let bin : FilePath := (".lake" : FilePath) / "build" / "bin"
+  let saved := if ← savedDir.isDir then #[(savedDir, bin)] else #[]
+  for (stash, dir) in ((← legacyStashes) ++ saved).map fun (s, d) => (abs s, abs d) do
+    acc ← putBackTree stash dir { acc with builds := acc.builds.push dir }
+    if ← stash.isDir then acc := { acc with stashesLeft := acc.stashesLeft.push stash }
+  let builds ← buildsDir
+  if ← builds.isDir then
+    for e in ← builds.readDir do
+      unless ← (e.path / "objects").isDir do IO.FS.removeDirAll e.path
+    if (← builds.readDir).isEmpty then IO.FS.removeDir builds
+  -- a package's `.lake/leanprof` that held only its stash
+  for pkg in ← workspacePackages do
+    let top := pkg / ".lake" / "leanprof"
+    if ← top.isDir then
+      if (← top.readDir).isEmpty then IO.FS.removeDir top
+  let cache ← legacyInstrumentedCache
+  if ← cache.isDir then IO.FS.removeDirAll cache
+  return { acc with builds := acc.builds.foldl (fun a d => if a.contains d then a else a.push d) #[] }
+
 /-- The environment `lake exe` runs a program with (`lake env` in `dir`): the
 workspace's `LEAN_PATH`, `LEAN_SYSROOT`, library paths and so on. Programs
 that load Lean modules at run time (`importModules`, `supportInterpreter`)
@@ -516,7 +717,6 @@ structure RunOpts where
   retime : Bool := false
   trace : Option String := none
   json : Option String := none
-  keep : Bool := false
   allocs : Bool := false
   counters : Bool := false
   frees : Bool := false
@@ -543,7 +743,9 @@ partial def parseRun (opts : RunOpts) : List String → Except String RunOpts
   | "--json" :: f :: rest => parseRun { opts with json := some f } rest
   -- `--out` as in the other commands: where this command's report goes
   | "--out" :: f :: rest => parseRun { opts with json := some f } rest
-  | "--keep" :: rest => parseRun { opts with keep := true } rest
+  -- before 0.2.0, kept the instrumented build in the project's; it is always
+  -- kept now, in leanprof's own (`ownBuildRoot`)
+  | "--keep" :: rest => parseRun opts rest
   | "--allocs" :: rest => parseRun { opts with allocs := true } rest
   | "--counters" :: rest => parseRun { opts with counters := true } rest
   | "--frees" :: rest => parseRun { opts with frees := true } rest
@@ -559,39 +761,6 @@ partial def parseRun (opts : RunOpts) : List String → Except String RunOpts
     else if opts.exe.isNone then parseRun { opts with exe := some a } rest
     else parseRun { opts with args := opts.args.push a } rest
 
-/-- The executable Lake builds for `exe`. -/
-def exePathOf (exe : String) : FilePath := (".lake" : FilePath) / "build" / "bin" / exe
-
-/-- The executable and Lake's records of it, which an instrumented build replaces. -/
-def exeFiles (exe : String) : List FilePath :=
-  exePathOf exe :: ["trace", "hash", "rsp"].map (exePathOf exe).withExtension
-
-def savedDir : FilePath := (".lake" : FilePath) / "leanprof" / "saved"
-
-/-- Keep the normal build of `exe` aside before replacing it with an instrumented one. -/
-def saveExe (exe : String) : IO Unit := do
-  IO.FS.createDirAll savedDir
-  for f in exeFiles exe do
-    if ← f.pathExists then
-      discard <| IO.Process.output { cmd := "cp", args := #["-p", f.toString, (savedDir / f.fileName.get!).toString] }
-
-/-- Put the normal build back, so running `exe` afterwards does not profile
-it; with no normal build to put back, remove the instrumented one (Lake
-builds a normal one next time). -/
-def restoreExe (exe : String) (removeUnsaved := true) : IO Unit := do
-  for f in exeFiles exe do
-    let saved := savedDir / f.fileName.get!
-    if ← saved.pathExists then
-      discard <| IO.Process.output { cmd := "mv", args := #[saved.toString, f.toString] }
-    else if removeUnsaved && (← f.pathExists) then
-      IO.FS.removeFile f
-
-/-- Undo an instrumented build: the normal objects of every package come
-back (Lake does not notice a new `LEAN_CC`, and nothing is recompiled), and
-so does the executable. -/
-def cleanupInstrumented (exe : String) : IO Unit := do
-  restoreObjects
-  restoreExe exe
 /-! ## Core-library coverage (`run --core`)
 
 Lean's precompiled libraries call the runtime directly, so the `-D` flags
@@ -732,37 +901,192 @@ def selfCheckProbe (root : FilePath) : IO (Except String (String × String)) := 
   finally
     discard <| IO.Process.output { cmd := "rm", args := #["-rf", dir.toString] }
 
-/-- Forget Lake's records (`.trace`, `.hash`) of the instrumented objects of
-the packages being profiled and of `exe`, once they are built. If leanprof is
-killed before it puts the normal build back (SIGKILL, a crash), a plain
-`lake build` then finds no record and compiles them normally again, instead
-of keeping instrumented objects that would carry the runtime into every
-later build. The next `leanprof run` (or `leanprof doctor`) restores the
-normal objects without compiling. -/
-partial def dropBuildRecords (deps : Bool) (exe : String) : IO Nat := do
-  let rec go (dir : FilePath) : IO Nat := do
-    unless ← dir.isDir do return 0
-    let mut n := 0
-    for e in ← dir.readDir do
-      if ← e.path.isDir then n := n + (← go e.path)
-      else if (e.fileName.splitOn ".c.o").length > 1 &&
-          (e.fileName.endsWith ".trace" || e.fileName.endsWith ".hash") then
-        IO.FS.removeFile e.path
-        n := n + 1
+/-! ## Instrumented builds, in leanprof's own build tree
+
+An instrumented build happens in `.lake/leanprof/build` (`ownBuildRoot`): the
+project's Lake (`leanprof-lake-builds --build`, LeanprofLakeHelper.lean)
+loads the workspace with every package's `buildDir` replaced by a directory
+there (`ownBuildDirs`), which holds a copy of the package's own build
+(`syncOwnBuild`) and what Lake builds in it. The project's build directories,
+the dependencies' included, are only read: leanprof never moves, deletes or
+writes anything in them, so there is nothing to put back after a run, a
+failure or a signal. The tree stays between runs: built again with the same
+settings, nothing unchanged is compiled again. -/
+
+def ownBuildRoot : IO FilePath := return (← stateDir) / "build"
+
+/-- Lake's artifact cache for instrumented builds. Lake keys a C object in its
+cache by its inputs, which include neither `LEAN_CC` nor leanprof's flags:
+with the user's cache, an instrumented build would take normal objects from
+it (and count nothing), and later plain builds would take the instrumented
+ones it put there. Emptied when the settings change (`prepareOwnBuild`). -/
+def ownCacheDir : IO FilePath := return (← ownBuildRoot) / "lake-cache"
+
+/-- leanprof's build directory for each distinct build directory of `builds`
+(packages sharing one share it), in order: `ownBuildRoot/N`. -/
+def ownBuildDirs (builds : Array PackageBuild) : IO (Array (FilePath × FilePath)) := do
+  let root ← ownBuildRoot
+  let mut out : Array (FilePath × FilePath) := #[]
+  for b in builds do
+    unless out.any (·.1 == b.dir) do out := out.push (b.dir, root / toString out.size)
+  return out
+
+/-- `p`, under the directory `src`, at the same place under `dst`. -/
+def rebase (p src dst : FilePath) : FilePath :=
+  if p == src then dst else ⟨dst.toString ++ (p.toString.drop src.toString.length).toString⟩
+
+/-- Whether a file of a build is a library (static or shared), or Lake's record
+of one: linked from objects, so built in leanprof's tree, never copied. -/
+def isLibraryFile (name : String) : Bool :=
+  [".a", ".so", ".dylib", ".dll"].any fun e =>
+    name.endsWith e || name.endsWith (e ++ ".trace") || name.endsWith (e ++ ".hash")
+
+/-- Copy `files` into the directory `dst` with their times and modes (`cp -p`;
+`-f`: replacing a read-only copy), as clones where the filesystem makes them
+(copy-on-write: no space taken until one of them changes; `--reflink=auto`
+with GNU cp, `-c` on macOS), plain copies where those are refused. -/
+def copyInto (files : Array FilePath) (dst : FilePath) : IO Unit := do
+  if files.isEmpty then return
+  IO.FS.createDirAll dst
+  let clone := if System.Platform.isOSX then #["-c"] else #["--reflink=auto"]
+  let mut i := 0
+  while i < files.size do
+    let args := (files.extract i (i + 256)).map (·.toString) |>.push dst.toString
+    i := i + 256
+    let out ← IO.Process.output { cmd := "cp", args := clone ++ #["-p", "-f"] ++ args, stdin := .null }
+    if out.exitCode != 0 then
+      let out ← IO.Process.output { cmd := "cp", args := #["-p", "-f"] ++ args, stdin := .null }
+      if out.exitCode != 0 then
+        throw <| IO.userError s!"copying the project's build into leanprof's ({dst}) failed: {out.stderr.trimAscii}"
+
+/-- Bring leanprof's copy `dst` of the build directory `src` up to date: each
+file of `src` that `dst` lacks, or holds with another size or modification time
+(copies keep the original's), is copied (`copyInto`). Nothing under `src` is
+changed. Left out: whatever is under `skip` (the build directories of other
+packages inside it, leanprof's files, the packages' executables), libraries
+(`isLibraryFile`), and objects (`isObjectFile`) unless `objects`: Lake builds
+those in leanprof's tree. Returns how many files were copied. -/
+partial def syncOwnBuild (src dst : FilePath) (skip : Array FilePath) (objects : Bool) : IO Nat := do
+  unless ← src.isDir do return 0
+  if isSkipped src skip then return 0
+  let mut todo : Array FilePath := #[]
+  let mut n := 0
+  for e in ← src.readDir do
+    let some m ← (try some <$> e.path.metadata catch _ => pure none) | continue  -- a dangling link
+    if m.type == .dir then
+      n := n + (← syncOwnBuild e.path (dst / e.fileName) skip objects)
+    else if m.type != .file || isLibraryFile e.fileName || (!objects && isObjectFile e.fileName) then
+      continue
+    else
+      let same ← try
+          let d ← (dst / e.fileName).metadata
+          pure (d.byteSize == m.byteSize && d.modified.sec == m.modified.sec && d.modified.nsec == m.modified.nsec)
+        catch _ => pure false
+      unless same do todo := todo.push e.path
+  copyInto todo dst
+  return n + todo.size
+
+/-- Remove what leanprof's build directory `dir` holds that was built with the
+settings of an earlier instrumented build: objects, libraries, and everything
+under `bins` (its executables' directories). Returns how many files. -/
+partial def removeBuilt (dir : FilePath) (bins : Array FilePath) : IO Nat := do
+  unless ← dir.isDir do return 0
+  if bins.contains dir then
+    let n := (← dir.readDir).size
+    IO.FS.removeDirAll dir
     return n
   let mut n := 0
-  for pkg in ← workspacePackages deps do
-    n := n + (← go (pkg / ".lake" / "build" / "ir"))
-  for f in (exeFiles exe).drop 1 do
-    if (f.extension == some "trace" || f.extension == some "hash") && (← f.pathExists) then
-      IO.FS.removeFile f
+  for e in ← dir.readDir do
+    if ← e.path.isDir then n := n + (← removeBuilt e.path bins)
+    else if isObjectFile e.fileName || isLibraryFile e.fileName then
+      IO.FS.removeFile e.path
+      n := n + 1
   return n
 
+/-- Make leanprof's build tree ready for an instrumented build of `builds`
+with `settings` (what decides how objects are compiled: the build's
+environment, leanprof's tools), and return leanprof's build directory for
+each of the project's (`ownBuildDirs`; real paths). Objects, libraries and
+executables built with other settings are removed first, with Lake's
+artifact cache (`ownCacheDir`); the whole tree when the packages build
+elsewhere than they did (`layout`). The settings are recorded once that is
+done, so an interruption leaves them to be removed again. Then each
+package's build is copied in (`syncOwnBuild`), without its objects, which Lake
+compiles through the wrapper, but those of a dependency with `--no-deps`
+(`deps := false`): its normal ones, Lake compiling only what is missing or
+out of date (as Lake would: LEANPROF_ROOT_ONLY). A dependency building in the
+root's build directory (the same one, not one inside it) is the root's. -/
+def prepareOwnBuild (builds : Array PackageBuild) (deps : Bool) (settings : String) :
+    IO (Array (FilePath × FilePath)) := do
+  let root ← ownBuildRoot
+  let dirs ← ownBuildDirs builds
+  let read (f : FilePath) : IO String := try IO.FS.readFile f catch _ => pure ""
+  let layout := "\n".intercalate (dirs.toList.map fun (u, o) => s!"{u}\t{o}")
+  if (← read (root / "layout")) != layout then
+    if ← root.isDir then IO.FS.removeDirAll root
+    IO.FS.createDirAll root
+    writeFileAtomic (root / "layout") layout
+  let settings := settings ++ s!"\ndeps={deps}"
+  if (← read (root / "settings")) != settings then
+    for (u, o) in dirs do
+      let bins := (builds.filter (·.dir == u)).map fun b => rebase b.bin u o
+      discard <| removeBuilt o bins
+    let cache ← ownCacheDir
+    if ← cache.isDir then IO.FS.removeDirAll cache
+    writeFileAtomic (root / "settings") settings
+  let userDirs := dirs.map (·.1)
+  let mut out := #[]
+  for (u, o) in dirs do
+    let bins := builds.filterMap fun b => if b.bin != u && isUnder b.bin u then some b.bin else none
+    let skip := (← scanSkips u userDirs) ++ bins
+    let ownsRoot := builds.any fun b => b.root && b.dir == u
+    discard <| syncOwnBuild u o skip (objects := !deps && !ownsRoot)
+    checkInterrupted
+    IO.FS.createDirAll o
+    out := out.push (u, ← IO.FS.realPath o)
+  return out
+
+/-- What makes leanprof's objects what they are, besides the build's
+environment: the wrapper and what it includes or runs (`scripts/leanprof-cc`,
+its awk scripts, `c/`), by content. -/
+def toolsFingerprint (root : FilePath) : IO String := do
+  let mut files : Array FilePath := #[root / "scripts" / "leanprof-cc",
+    root / "scripts" / "leanprof-tiny.awk", root / "scripts" / "leanprof-untimed.awk"]
+  if ← (root / "c").isDir then
+    files := files ++ ((← (root / "c").readDir).map (·.path)).qsort (·.toString < ·.toString)
+  let mut out := ""
+  for f in files do
+    if ← f.pathExists then
+      out := out ++ s!"{f.fileName.getD ""}={Leanprof.Contract.fnv1a (← IO.FS.readBinFile f)}\n"
+  return out
+
+/-- The variables `scripts/leanprof-cc` reads when it compiles (not when it
+links), but `LEANPROF_ROOT_BUILD`, which follows from leanprof's build
+directories (`prepareOwnBuild`'s `layout`). -/
+def compileVars : Array String :=
+  #["LEAN_CC", "LEANPROF_AUTO", "LEANPROF_AUTO_TINY", "LEANPROF_ALLOCS", "LEANPROF_COUNTERS",
+    "LEANPROF_FREES", "LEANPROF_RETAINED", "LEANPROF_ROOT_ONLY", "LEANPROF_UNTIMED", "LEANPROF_WHY",
+    "LEANPROF_SANITIZE", "LEANPROF_REAL_CC"]
+
+initialize builtMemo : IO.Ref (Option (String × Leanprof.LakeBuilds.Built)) ← IO.mkRef none
+
+/-- The instrumented executable `buildWithShims` built for `exe`, in
+leanprof's build tree, and the environment `lake exe` would run it with. -/
+def instrumentedBuild (exe : String) : IO Leanprof.LakeBuilds.Built := do
+  match ← builtMemo.get with
+  | some (e, b) => if e == exe then return b
+  | none => pure ()
+  throw <| IO.userError s!"leanprof built no instrumented {exe}"
+
+/-- The instrumented executable built for `exe` (`instrumentedBuild`). -/
+def instrumentedExe (exe : String) : IO FilePath := return (← instrumentedBuild exe).exe
+
 /-- Build `exe` with the copy shims in every package (with `deps := false`,
-only the root package; and, with `auto`, every function timed). A project that does not depend on leanprof gets leanprof's
-runtime compiled for its own Lean version, linked in by the wrapper. A failure
-anywhere from setting the executable aside to the build itself puts the
-normal build back. -/
+only the root package; and, with `auto`, every function timed), in leanprof's
+build tree, never in the project's own. A project that does not depend on
+leanprof gets leanprof's runtime compiled for its own Lean version, linked in
+by the wrapper. Returns Lake's exit code; the executable built is
+`instrumentedExe`. -/
 def buildWithShims (exe : String) (auto : Option String) (allocs : Bool := false)
     (counters : Bool := false) (frees : Bool := false) (extraEnv : Array (String × Option String) := #[])
     (deps : Bool := true) (retained : Bool := false) : IO UInt32 := do
@@ -777,87 +1101,106 @@ def buildWithShims (exe : String) (auto : Option String) (allocs : Bool := false
       "(export PATH=$HOME/.elan/bin:$PATH); `leanprof doctor` checks the setup"
     Leanprof.Contract.reportError "lean_not_found" msg
     throw <| IO.userError msg
-  -- a normal executable kept aside by an interrupted or `--keep` run comes back first
-  restoreExe exe (removeUnsaved := false)
-  -- From here every step changes the build (the executable is kept aside and
-  -- removed, the runtime compiled, objects set aside, the build run): a
-  -- failure at any of them, or a signal (caught from now on), puts the
-  -- normal build back.
+  if ← legacyLeft then
+    IO.eprintln ("leanprof: an interrupted run of an older leanprof left normal objects aside and its " ++
+      "instrumented build in the project's build directories; `leanprof doctor` puts back what it can " ++
+      "without replacing anything, and says what is left (this run only reads them)")
+  -- a signal stops the build at the next step; there is nothing to undo
   guardSignals 0
-  let exeRemoved ← IO.mkRef false
-  let undo : IO Unit := do
-    restoreObjects
-    restoreExe exe (removeUnsaved := ← exeRemoved.get)
-  let rc ← try
-      saveExe exe
-      -- Lake would keep an executable linked against an older leanprof runtime
-      -- (the rebuilt objects hash the same): make it relink
-      exeRemoved.set true
-      for f in exeFiles exe do
-        if ← f.pathExists then IO.FS.removeFile f
-      let cwd ← IO.currentDir
-      let linked := (← ((".lake" : FilePath) / "packages" / "leanprof").pathExists) ||
-        (← IO.FS.realPath root) == (← IO.FS.realPath cwd)
-      let mut runtimeEnv : Array (String × Option String) := #[]
-      unless linked do
-        let leanPrefix := (← IO.Process.output { cmd := "lean", args := #["--print-prefix"] }).stdout.trimAscii.toString
-        IO.FS.createDirAll ((".lake" : FilePath) / "leanprof")
-        let obj := cwd / ".lake" / "leanprof" / "runtime.o"
-        let rt := cwd / ".lake" / "leanprof" / "runtime-core.o"
-        let sc := cwd / ".lake" / "leanprof" / "runtime-selfcheck.o"
-        -- -mno-outline as in the lakefile: Apple clang's outliner made the
-        -- program's probes differ from (and cost more than) the calibrated ones
-        let inc := #["-O2", "-fPIC"] ++ (if System.Platform.isOSX then #["-mno-outline"] else #[]) ++
-          #["-I", leanPrefix ++ "/include", "-c"]
-        -- the runtime, and its self-check compiled as Lake compiles the program's
-        -- C (leanc with LEAN_CC set to the wrapper; copy flags only), in one object
-        let steps : List (String × Array String × Array (String × Option String)) := [
-          ("cc", inc ++ #[(root / "c" / "leanprof.c").toString, "-o", rt.toString], #[]),
-          ("leanc", #["-O2", "-c", (root / "c" / "selfcheck.c").toString, "-o", sc.toString], selfCheckEnv wrapper),
-          ("ld", #["-r", "-o", obj.toString, rt.toString, sc.toString], #[])]
-        if let some p ← ccProblem then
-          throw <| IO.userError s!"leanprof compiles its runtime with the C compiler: {p}"
-        for (cmd, args, env) in steps do
-          let out ← IO.Process.output { cmd, args, env }
-          if out.exitCode != 0 then
-            throw <| IO.userError s!"compiling leanprof's runtime failed ({cmd}):\n{out.stderr}"
-        runtimeEnv := #[("LEANPROF_RUNTIME", some obj.toString)]
-      checkInterrupted
-      -- dependencies Lake has not downloaded yet (a fresh clone) are fetched
-      -- first, so that they are set aside and put back like the others
-      -- (loading the workspace resolves them; their output stays visible)
-      if deps then discard <| spawnWait "lake" #["env", "true"] #[]
-      checkInterrupted
-      -- Lake does not notice a new LEAN_CC, so objects built without it must go:
-      -- they wait in .lake/leanprof/normal-objects and come back afterwards
-      let (stashed, pkgs) ← stashObjects deps
-      IO.eprintln s!"leanprof: building {exe} with copy shims{if auto.isSome then " and every function timed" else ""}{if allocs then " and allocations counted" else ""}{if counters then " and reuse/closure counters" else ""}{if frees then " and frees timed" else ""}{if retained then " and objects followed to their frees" else ""} in {if deps then "every package" else "the root package only"} ({stashed} normal objects of {pkgs} package{if pkgs == 1 then "" else "s"} set aside)"
-      let buildEnv := #[("LEAN_CC", some wrapper.toString), ("LEANPROF_AUTO", auto),
-        ("LEANPROF_ALLOCS", if allocs then some "1" else none),
-        ("LEANPROF_COUNTERS", if counters then some "1" else none),
-        ("LEANPROF_FREES", if frees then some "1" else none),
-        ("LEANPROF_RETAINED", if retained then some "1" else none),
-        -- the build may run instrumented code (precompiled modules are loaded
-        -- into `lean`): no reports from it, and none over the program's
-        ("LEANPROF_QUIET", some "1"), ("LEANPROF_JSON", none), ("LEANPROF_TRACE", none),
-        ("LEANPROF_STAT", none)] ++ runtimeEnv ++ extraEnv
-      checkInterrupted
-      spawnWait "lake" #["build", exe] buildEnv
-    catch e => undo; throw e
-  if rc != 0 || (← caughtSignal) != 0 then
-    undo
-    checkInterrupted
+  builtMemo.set none
+  let cwd ← IO.currentDir
+  let linked ← dependsOnLeanprof
+  let mut runtimeEnv : Array (String × Option String) := #[]
+  unless linked do
+    let leanPrefix := (← IO.Process.output { cmd := "lean", args := #["--print-prefix"] }).stdout.trimAscii.toString
+    IO.FS.createDirAll ((".lake" : FilePath) / "leanprof")
+    let obj := cwd / ".lake" / "leanprof" / "runtime.o"
+    let rt := cwd / ".lake" / "leanprof" / "runtime-core.o"
+    let sc := cwd / ".lake" / "leanprof" / "runtime-selfcheck.o"
+    -- -mno-outline as in the lakefile: Apple clang's outliner made the
+    -- program's probes differ from (and cost more than) the calibrated ones
+    let inc := #["-O2", "-fPIC"] ++ (if System.Platform.isOSX then #["-mno-outline"] else #[]) ++
+      #["-I", leanPrefix ++ "/include", "-c"]
+    -- the runtime, and its self-check compiled as Lake compiles the program's
+    -- C (leanc with LEAN_CC set to the wrapper; copy flags only), in one object
+    let steps : List (String × Array String × Array (String × Option String)) := [
+      ("cc", inc ++ #[(root / "c" / "leanprof.c").toString, "-o", rt.toString], #[]),
+      ("leanc", #["-O2", "-c", (root / "c" / "selfcheck.c").toString, "-o", sc.toString], selfCheckEnv wrapper),
+      ("ld", #["-r", "-o", obj.toString, rt.toString, sc.toString], #[])]
+    if let some p ← ccProblem then
+      throw <| IO.userError s!"leanprof compiles its runtime with the C compiler: {p}"
+    for (cmd, args, env) in steps do
+      let out ← IO.Process.output { cmd, args, env }
+      if out.exitCode != 0 then
+        throw <| IO.userError s!"compiling leanprof's runtime failed ({cmd}):\n{out.stderr}"
+    runtimeEnv := #[("LEANPROF_RUNTIME", some obj.toString)]
+  checkInterrupted
+  -- every package and where it builds, dependencies Lake has not downloaded
+  -- yet (a fresh clone, no manifest) included, with or without `--no-deps`
+  let builds ← workspaceBuilds
+  let some rootBuild := builds.find? (·.root) | throw <| IO.userError "Lake names no root package"
+  checkInterrupted
+  let env := #[("LEAN_CC", some wrapper.toString), ("LEANPROF_AUTO", auto),
+    ("LEANPROF_ALLOCS", if allocs then some "1" else none),
+    ("LEANPROF_COUNTERS", if counters then some "1" else none),
+    ("LEANPROF_FREES", if frees then some "1" else none),
+    ("LEANPROF_RETAINED", if retained then some "1" else none),
+    ("LEANPROF_ROOT_ONLY", if deps then none else some "1")] ++ extraEnv
+  -- what the objects are compiled with: every variable the wrapper reads when
+  -- compiling, as this build sets it or inherits it, a file it names by content
+  -- (what is linked in, the runtime and `--core`'s libraries, is not: the
+  -- executable is linked again each time)
+  let mut settings := ← toolsFingerprint root
+  for k in compileVars do
+    let v ← match env.find? (·.1 == k) with
+      | some (_, v) => pure v
+      | none => IO.getEnv k
+    settings := settings ++ s!"{k}={v.getD ""}"
+    if let some f := v then
+      if !(← (f : FilePath).isDir) && (← (f : FilePath).pathExists) then
+        settings := settings ++ s!" {Leanprof.Contract.fnv1a (← IO.FS.readBinFile f)}"
+    settings := settings ++ "\n"
+  let dirs ← prepareOwnBuild builds deps settings
+  let some (_, rootOwn) := dirs.find? (·.1 == rootBuild.dir) | throw <| IO.userError "no build directory for the root package"
+  let ownRoot ← IO.FS.realPath (← ownBuildRoot)
+  let map := ownRoot / "map"
+  writeFileAtomic map ("\n".intercalate (dirs.toList.map fun (u, o) => s!"{u}\t{o}"))
+  IO.eprintln s!"leanprof: building {exe} with copy shims{if auto.isSome then " and every function timed" else ""}{if allocs then " and allocations counted" else ""}{if counters then " and reuse/closure counters" else ""}{if frees then " and frees timed" else ""}{if retained then " and objects followed to their frees" else ""} in {if deps then "every package" else "the root package only"}, in {← shownPath (← ownBuildRoot)} (the project's own build is only read)"
+  let buildEnv := env ++ #[("LEANPROF_ROOT_BUILD", some rootOwn.toString),
+    ("LAKE_CACHE_DIR", some (← ownCacheDir).toString),
+    -- the build may run instrumented code (precompiled modules are loaded
+    -- into `lean`): no reports from it, and none over the program's
+    ("LEANPROF_QUIET", some "1"), ("LEANPROF_JSON", none), ("LEANPROF_TRACE", none),
+    ("LEANPROF_STAT", none), ("LEAN_PATH", none)] ++ runtimeEnv
+  checkInterrupted
+  let helper ← Leanprof.LakeBuilds.findHelper (← projectSysroot)
+  let child ← IO.Process.spawn {
+    cmd := helper.toString, args := #[(← projectSysroot).toString, "--build", map.toString, ownRoot.toString, exe]
+    env := buildEnv, stdin := .null, stdout := .piped, stderr := .inherit }
+  guardSignals child.pid
+  let (out, rc) ← try
+      let out ← child.stdout.readToEnd
+      pure (out, ← child.wait)
+    finally guardSignals 0
+  checkInterrupted
+  if rc != 0 then
     -- the probes are compiled by the system's C compiler: say so when it is the cause
     let cc ← ccProblem
     if let some p := cc then IO.eprintln s!"leanprof: {p}"
     Leanprof.Contract.reportError "build_failed" s!"`lake build {exe}` with leanprof's probes failed (exit code {rc})"
       (cc.map (s!"the C compiler cannot build leanprof's runtime: " ++ ·) |>.getD "")
-  else
-    discard <| dropBuildRecords deps exe
-  return rc
-
-/-- The executable Lake builds for `exe`. -/
-def exePath (exe : String) : FilePath := (".lake" : FilePath) / "build" / "bin" / exe
+    return rc
+  match Leanprof.LakeBuilds.parseBuilt out with
+  | .ok b =>
+    -- as `lake env` would: without the wrapper, nor leanprof's own variables
+    let env := b.env.filter fun (k, v) => !(k.startsWith "LEANPROF_" || k == "LEAN_CC" || v == some "")
+    -- the runtime reads declarations' positions from the `.ilean` files built
+    -- with the program, in leanprof's directories
+    let ileans := "\n".intercalate (b.ileans.toList.map fun (lib, src, pkg) => s!"{lib}\t{src}\t{pkg}")
+    let env := env.push ("LEANPROF_ILEAN_DIRS", some ileans)
+    builtMemo.set (some (exe, { b with env }))
+    return 0
+  | .error e => throw <| IO.userError s!"leanprof-lake-builds said what it built unreadably: {e}"
 
 /-- The prefix of the Lean toolchain whose sources and `.ilean` files describe
 Lean's own code in `bin`: the toolchain `bin` is in, else `lean --print-prefix`. -/
@@ -880,16 +1223,16 @@ def instrumentedEnv (exe : String) (opts : RunOpts) (env : Array (String × Opti
     IO (Array (String × Option String)) := do
   let fix (v : Option String) : IO (Option String) := v.mapM fun p => return (← absPath p).toString
   -- as `lake exe` would run it, then leanprof's own variables
-  let mut env' ← lakeRunEnv
+  let mut env' := (← instrumentedBuild exe).env
   for (k, v) in env do
     env' := env'.push (k, ← if k == "LEANPROF_JSON" || k == "LEANPROF_TRACE" then fix v else pure v)
   if opts.cwd.isSome then env' := env'.push ("LEANPROF_PROJECT", some (← IO.currentDir).toString)
   -- positions of Lean's own functions (copies inside its libraries with `--core`)
-  if let some pre ← toolchainPrefix (exePath exe) then env' := env'.push ("LEANPROF_CORE_DIR", some pre)
+  if let some pre ← toolchainPrefix (← instrumentedExe exe) then env' := env'.push ("LEANPROF_CORE_DIR", some pre)
   return env'
 
 def runInstrumented (exe : String) (opts : RunOpts) (env : Array (String × Option String)) : IO UInt32 := do
-  spawnWait (← absPath (exePath exe)).toString opts.args (← instrumentedEnv exe opts env) (opts.cwd.map (·))
+  spawnWait (← instrumentedExe exe).toString opts.args (← instrumentedEnv exe opts env) (opts.cwd.map (·))
 
 /-- The last report: what `run`, `stat`, `sample` and `measure` leave, and
 what `explain`, `html`, MCP `report`/`hot`/`explain` and `#leanprof` read by
@@ -917,12 +1260,12 @@ def runProvenance (mode exe : String) (opts : RunOpts) (allocs frees : Bool) : I
     ("time_tiny", Json.bool opts.timeTiny), ("allocs", Json.bool allocs), ("counters", Json.bool opts.counters),
     ("frees", Json.bool frees), ("core", Json.bool opts.core), ("deps", Json.bool opts.deps),
     ("all_copies", Json.bool opts.allCopies), ("retime", Json.bool opts.retime)]
-  Leanprof.Contract.provenance (← Leanprof.Contract.workload exe opts.args (some (exePath exe))) build
+  Leanprof.Contract.provenance (← Leanprof.Contract.workload exe opts.args (some (← instrumentedExe exe))) build
 
 /-- One build and run of `run`: the report goes to `json`; `extraEnv` is
-added to the build's environment; with `keep`, the instrumented build stays. -/
+added to the build's environment. -/
 def runOnce (exe : String) (opts : RunOpts) (coreEnv : Array (String × Option String)) (json : String)
-    (keep : Bool) (extraEnv : Array (String × Option String) := #[]) : IO UInt32 := do
+    (extraEnv : Array (String × Option String) := #[]) : IO UInt32 := do
   let rc ← buildWithShims exe opts.auto opts.allocs opts.counters opts.frees (coreEnv ++ tinyEnv opts ++ extraEnv)
     opts.deps opts.retained
   if rc != 0 then return rc
@@ -931,10 +1274,7 @@ def runOnce (exe : String) (opts : RunOpts) (coreEnv : Array (String × Option S
       ("LEANPROF_PROVENANCE", some prov.compress)] ++
     (if opts.retained then #[("LEANPROF_RETAINED", some "1")] else #[]) ++
     (if opts.allCopies then #[("LEANPROF_ALL_COPIES", some "1")] else #[])
-  try runInstrumented exe opts runEnv
-    finally
-      unless keep do
-        cleanupInstrumented exe
+  runInstrumented exe opts runEnv
 
 /-- The `profile!` scopes of a report that went light (too small to time:
 `timed_calls` below `calls`), as `name` and `pos`, with their rows. -/
@@ -973,24 +1313,26 @@ def str (j : Json) (k : String) : String :=
   (j.getObjVal? k >>= Json.getStr?).toOption.getD ""
 
 def loadReport (path : String) : IO Report := do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
+  let j ← Leanprof.Contract.readReport path
   let exact := str j "unit" == "heartbeats"
   let isElab := (j.getObjVal? "elab" >>= Json.getBool?).toOption.getD false
+  -- an elab report's costs are in its `unit` (`total`), a run's in nanoseconds (`total_ns`)
+  let tk := if isElab then "total" else "total_ns"
   let sc := (j.getObjVal? "self_check").toOption.getD Json.null
-  let mut r : Report := { exact, isElab, total := num j "wall_ns", selfCheck := str sc "warning" }
+  let mut r : Report := { exact, isElab, total := if isElab then num j "total" else num j "wall_ns", selfCheck := str sc "warning" }
   for s in (j.getObjVal? "scopes" >>= Json.getArr?).toOption.getD #[] do
     let key := if (str s "key").isEmpty then s!"{str s "name"} {str s "pos"}" else str s "key"
     -- a declaration's elaboration, kernel and compiler lines share its key
     let (t, c) := r.scopes.getD key (0, 0)
-    r := { r with scopes := r.scopes.insert key (t + num s "total_ns", c + (num s "calls").toUInt64.toNat),
-                  named := r.named.insert (str s "name") (r.named.getD (str s "name") 0 + num s "total_ns") }
+    r := { r with scopes := r.scopes.insert key (t + num s tk, c + (num s "calls").toUInt64.toNat),
+                  named := r.named.insert (str s "name") (r.named.getD (str s "name") 0 + num s tk) }
     let small := ((s.getObjVal? "too_small" >>= Json.getArr?).toOption.getD #[]).filterMap (·.getStr?.toOption)
     if !small.isEmpty then r := { r with tooSmall := r.tooSmall.insert key small }
     if small.contains "total_ns" then r := { r with smallNamed := r.smallNamed.push (str s "name") }
   -- project reports (`elab --project`): each module's total, as `module M`
   if (j.getObjVal? "project" >>= Json.getBool?).toOption.getD false then
     for f in (j.getObjVal? "files" >>= Json.getArr?).toOption.getD #[] do
-      r := { r with scopes := r.scopes.insert (str f "key") (num f "total_ns", 0) }
+      r := { r with scopes := r.scopes.insert (str f "key") (num f tk, 0) }
   for c in (j.getObjVal? "copies" >>= Json.getArr?).toOption.getD #[] do
     let n := (num c "shared").toUInt64.toNat + (num c "multi_threaded").toUInt64.toNat
     if n > 0 then
@@ -1044,7 +1386,7 @@ def runRetime (exe : String) (opts : RunOpts) (coreEnv : Array (String × Option
   let json := opts.json.getD lastReport.toString
   let first := (".lake" : FilePath) / "leanprof" / "retime-first.json"
   IO.FS.createDirAll (first.parent.getD ".")
-  let rc ← runOnce exe opts coreEnv first.toString false
+  let rc ← runOnce exe opts coreEnv first.toString
   if rc != 0 then
     publishReport first
     return rc
@@ -1060,7 +1402,7 @@ def runRetime (exe : String) (opts : RunOpts) (coreEnv : Array (String × Option
   let names := ", ".intercalate (light.toList.map fun (n, p, _) => s!"{n} ({p})")
   let them := if light.size == 1 then "it" else "them"
   IO.eprintln s!"leanprof: {light.size} scope{if light.size == 1 then "" else "s"} too small to time: {names}; building and running again with {them} compiled out"
-  let rc ← runOnce exe opts coreEnv json opts.keep #[("LEANPROF_UNTIMED", some (← absPath list).toString)]
+  let rc ← runOnce exe opts coreEnv json #[("LEANPROF_UNTIMED", some (← absPath list).toString)]
   unless ← (json : FilePath).pathExists do return rc
   let r2 ← IO.ofExcept (Json.parse (← IO.FS.readFile json))
   let rows2 := (r2.getObjVal? "scopes" >>= Json.getArr?).toOption.getD #[]
@@ -1109,7 +1451,7 @@ def run (argv : List String) : IO UInt32 := do
   if opts.retime then return ← runRetime exe opts coreEnv
   -- written where asked (--json/--out), and always as the last report
   let json := opts.json.getD lastReport.toString
-  let rc ← runOnce exe opts coreEnv json opts.keep
+  let rc ← runOnce exe opts coreEnv json
   publishReport json
   return rc
 
@@ -1200,10 +1542,27 @@ def compare (argv : List String) : IO UInt32 := do
   let new ← loadReport newPath
   let findings ← loadFindings explainPath
   -- reports of another Lean version or platform are not of the same code: said first
-  let (provCheck, refusals, provWarnings) := Leanprof.Contract.provenanceCheck bjRaw njRaw
+  -- in the current layout (an elab report of version 3 renamed), as `loadReport` reads them
+  let upgraded (path : String) (j : Json) := IO.ofExcept (Leanprof.Contract.upgradeReport j |>.mapError (s!"{path}: " ++ ·))
+  let bj ← upgraded basePath bjRaw
+  let nj ← upgraded newPath njRaw
+  let (provCheck, refusals, provWarnings) := Leanprof.Contract.provenanceCheck bj nj
   for w in refusals ++ provWarnings do
     say s!"warning: {w}{if refusals.contains w then " (the reports may not be comparable)" else ""}"
     notes.modify (·.push w)
+  -- two elab reports measured differently (heartbeats and time, or times made in parallel and
+  -- one declaration at a time): their costs are not put side by side; exit code 2
+  if base.isElab && new.isElab then
+    if let some why := Leanprof.Regress.elabIncomparable bj nj then
+      say s!"not compared: {why}"
+      if json then
+        IO.println (Json.mkObj [("schema", Leanprof.Contract.schema "compare"), ("leanprof", Json.str "compare"),
+          ("base", Json.str basePath), ("new", Json.str newPath), ("kind", Json.str "elab"),
+          ("comparable", Json.bool false), ("reason", Json.str why),
+          ("regressions", toJson (0 : Nat)), ("regressed", Json.bool false),
+          ("scopes", Json.arr #[]), ("copies", Json.arr #[]), ("notes", toJson ((← notes.get).push why)),
+          ("provenance", provCheck)]).pretty
+      return 2
   let mut regressions := 0
   let mut slowerDecls : Array String := #[]
   say s!"scopes (time: regression above +{fmt2 thr}% and {fmt2 minMs} ms; calls: any change)"
@@ -1248,8 +1607,8 @@ def compare (argv : List String) : IO UInt32 := do
   if base.isElab && new.isElab && base.total > 0 then
     say s!"total: {amt base.total} -> {amt new.total} ({fmt2 ((new.total - base.total) / base.total * 100)}%)"
   if base.exact && new.exact && !slowerDecls.isEmpty then
-    let bj ← IO.ofExcept (Json.parse (← IO.FS.readFile basePath))
-    let nj ← IO.ofExcept (Json.parse (← IO.FS.readFile newPath))
+    let bj ← Leanprof.Contract.readReport basePath
+    let nj ← Leanprof.Contract.readReport newPath
     say "why (what changed inside each declaration that got more expensive; counts are exact, heartbeats nearly so)"
     for e in explainElab bj nj slowerDecls do
       for l in whyText e 8 do say l
@@ -1302,6 +1661,7 @@ def compare (argv : List String) : IO UInt32 := do
     IO.println (Json.mkObj [("schema", Leanprof.Contract.schema "compare"), ("leanprof", Json.str "compare"),
       ("base", Json.str basePath), ("new", Json.str newPath),
       ("kind", Json.str (if base.isElab then "elab" else "run")),
+      ("comparable", Json.bool true), ("reason", Json.str ""),
       ("unit", Json.str (if base.exact then "heartbeats" else "ns")),
       ("threshold_pct", toJson thr), ("min_ms", toJson minMs),
       ("regressions", toJson regressions), ("regressed", Json.bool (regressions > 0)),
@@ -1427,7 +1787,7 @@ def sample (argv : List String) : IO UInt32 := do
   let some target := o.exe | throw <| IO.userError (usageFor "sample")
   -- a path (`/…/bin/lean`, `./prog`) is sampled as it is; a name is a target of this project
   let isPath := target.contains '/'
-  let bin : FilePath ← if isPath then absPath target else pure ((".lake" : FilePath) / "build" / "bin" / target)
+  let bin : FilePath ← if isPath then absPath target else exePath target
   let exe := bin.fileName.getD target
   if isPath then
     unless ← bin.pathExists do throw <| IO.userError s!"{target}: no such file"
@@ -1744,11 +2104,12 @@ def sibling (report : String) (suffix : String) : String :=
 or it has errors. -/
 def sinceLast (report : String) (keepBase : Bool) : IO Unit := do
   unless ← (report : System.FilePath).pathExists do return
-  let nj ← IO.ofExcept (Json.parse (← IO.FS.readFile report))
+  let nj ← Leanprof.Contract.readReport report
   let base := sibling report "base"
   let delta := sibling report "delta"
+  -- a base this leanprof cannot read (another version) is replaced, as if there were none
   let bj? ← if ← (base : System.FilePath).pathExists then
-      pure ((Json.parse (← IO.FS.readFile base)).toOption) else pure none
+      (try pure (some (← Leanprof.Contract.readReport base)) catch _ => pure none) else pure none
   let d := match bj? with
     | some bj => Leanprof.Delta.compute bj nj
     | none => Leanprof.Delta.first nj
@@ -1868,16 +2229,18 @@ def runWithHardware (cmd : String) (args : Array String) (env : Array (String ×
   if System.Platform.isOSX || System.Platform.isWindows then
     return (← guardedOutput { cmd, args, cwd, env, stdin := .null }, none, none)
   guardSignals 0
-  let pid ← IO.Process.getPID
-  let outPath : FilePath := s!"/tmp/leanprof-perf-out-{pid}.tmp"
-  let errPath : FilePath := s!"/tmp/leanprof-perf-err-{pid}.tmp"
+  -- the child's output goes to files in a directory only this user can enter (`createTempDir`),
+  -- not to names in the shared temporary directory, which another user could make links of first
+  let dir ← IO.FS.createTempDir
+  let outPath := dir / "stdout"
+  let errPath := dir / "stderr"
   let envArr := env.map fun (k, v?) => match v? with | some v => s!"{k}={v}" | none => k
   let cwdStr := (cwd.map (·.toString)).getD ""
-  let (code, ins, cyc) ← perfRunRaw cmd args envArr cwdStr outPath.toString errPath.toString
-  let stdout ← try IO.FS.readFile outPath catch _ => pure ""
-  let stderr ← try IO.FS.readFile errPath catch _ => pure ""
-  try IO.FS.removeFile outPath catch _ => pure ()
-  try IO.FS.removeFile errPath catch _ => pure ()
+  let ((code, ins, cyc), stdout, stderr) ← try
+      let r ← perfRunRaw cmd args envArr cwdStr outPath.toString errPath.toString
+      pure (r, ← (try IO.FS.readFile outPath catch _ => pure ""), ← (try IO.FS.readFile errPath catch _ => pure ""))
+    finally
+      try IO.FS.removeDirAll dir catch _ => pure ()
   return ({ exitCode := code, stdout, stderr },
     if ins > 0 then some ins.toNat else none,
     if cyc > 0 then some cyc.toNat else none)
@@ -1922,9 +2285,9 @@ def measureCmd (argv : List String) : IO UInt32 := do
   IO.FS.createDirAll dir
   let reportPath := dir / "report.json"  -- the last run's stays, for `#leanprof`
   let coreDir ← if o.core then
-      pure ((← toolchainPrefix (exePath exe)).toArray.map (("LEANPROF_CORE_DIR", some ·)))
+      pure ((← toolchainPrefix (← instrumentedExe exe)).toArray.map (("LEANPROF_CORE_DIR", some ·)))
     else pure #[]
-  let env := (← lakeRunEnv) ++ #[("LEANPROF_QUIET", some "1"), ("LEANPROF_JSON", some reportPath.toString)] ++ coreDir
+  let env := (← instrumentedBuild exe).env ++ #[("LEANPROF_QUIET", some "1"), ("LEANPROF_JSON", some reportPath.toString)] ++ coreDir
   let mut times : Array Nat := #[]
   let mut instrRuns : Array Nat := #[]
   let mut cycleRuns : Array Nat := #[]
@@ -1934,40 +2297,37 @@ def measureCmd (argv : List String) : IO UInt32 := do
   -- runs whose --scope time was too small to measure: a 0 there is no time
   let mut smallRuns := 0
   let (load0, cpus) ← machineLoad
-  try
-    for i in [0:o.warmup + o.runs] do
-      if ← reportPath.pathExists then IO.FS.removeFile reportPath
-      -- a stale output file must not pass for this run's
-      if let some f := o.checkOutput then
-        if ← (f : FilePath).pathExists then IO.FS.removeFile f
-      -- a signal between two runs: no next run
-      checkInterrupted
-      let t0 ← IO.monoNanosNow
-      let (out, ins?, cyc?) ← runWithHardware (exePath exe).toString o.args env
-      let t1 ← IO.monoNanosNow
-      checkInterrupted
-      if i < o.warmup then continue
-      if let some ins := ins? then instrRuns := instrRuns.push ins
-      if let some cyc := cyc? then cycleRuns := cycleRuns.push cyc
-      let report ← if ← reportPath.pathExists then loadReport reportPath.toString else pure {}
-      -- --scope: the scope's own total, without start-up and setup
-      times := times.push <| ← match o.scope with
-        | none => pure (t1 - t0)
-        | some s => match report.named.get? s with
-          | some ns => pure ns.toUInt64.toNat
-          | none => throw <| IO.userError (s!"scope {s} is not in the report of {exe} " ++
-              s!"(mark it with profile! \"{s}\"; its scopes: {report.named.toList.map (·.1)})")
-      if o.scope.any report.smallNamed.contains then smallRuns := smallRuns + 1
-      codes := codes.push out.exitCode
-      if out.exitCode != 0 && codes.size == 1 then
-        IO.eprintln s!"leanprof: {exe} exited with {out.exitCode}:\n{out.stderr}"
-      hashes := hashes.push <| ← match o.checkOutput with
-        | some f => do
-          if ← (f : FilePath).pathExists then pure (fnv1a (← IO.FS.readBinFile f)) else pure "missing"
-        | none => pure (fnv1a (dropLines o.ignoreLines out.stdout).toUTF8)
-      reports := reports.push report
-  finally
-    cleanupInstrumented exe
+  for i in [0:o.warmup + o.runs] do
+    if ← reportPath.pathExists then IO.FS.removeFile reportPath
+    -- a stale output file must not pass for this run's
+    if let some f := o.checkOutput then
+      if ← (f : FilePath).pathExists then IO.FS.removeFile f
+    -- a signal between two runs: no next run
+    checkInterrupted
+    let t0 ← IO.monoNanosNow
+    let (out, ins?, cyc?) ← runWithHardware (← instrumentedExe exe).toString o.args env
+    let t1 ← IO.monoNanosNow
+    checkInterrupted
+    if i < o.warmup then continue
+    if let some ins := ins? then instrRuns := instrRuns.push ins
+    if let some cyc := cyc? then cycleRuns := cycleRuns.push cyc
+    let report ← if ← reportPath.pathExists then loadReport reportPath.toString else pure {}
+    -- --scope: the scope's own total, without start-up and setup
+    times := times.push <| ← match o.scope with
+      | none => pure (t1 - t0)
+      | some s => match report.named.get? s with
+        | some ns => pure ns.toUInt64.toNat
+        | none => throw <| IO.userError (s!"scope {s} is not in the report of {exe} " ++
+            s!"(mark it with profile! \"{s}\"; its scopes: {report.named.toList.map (·.1)})")
+    if o.scope.any report.smallNamed.contains then smallRuns := smallRuns + 1
+    codes := codes.push out.exitCode
+    if out.exitCode != 0 && codes.size == 1 then
+      IO.eprintln s!"leanprof: {exe} exited with {out.exitCode}:\n{out.stderr}"
+    hashes := hashes.push <| ← match o.checkOutput with
+      | some f => do
+        if ← (f : FilePath).pathExists then pure (fnv1a (← IO.FS.readBinFile f)) else pure "missing"
+      | none => pure (fnv1a (dropLines o.ignoreLines out.stdout).toUTF8)
+    reports := reports.push report
   let (load1, _) ← machineLoad
   let loadMax := match load0, load1 with
     | some a, some b => some (max a b) | some a, none | none, some a => some a | none, none => none
@@ -2002,7 +2362,7 @@ def measureCmd (argv : List String) : IO UInt32 := do
     hbComplete := ((← Leanprof.Experiment.incompleteFiles hbPath).isEmpty)
     unless hbComplete do
       IO.eprintln "leanprof measure: a --heartbeats-files profile stops at an error; judge will not compare its heartbeats"
-  let prov ← Leanprof.Contract.provenance (← Leanprof.Contract.workload exe o.args (some (exePath exe)))
+  let prov ← Leanprof.Contract.provenance (← Leanprof.Contract.workload exe o.args (some (← instrumentedExe exe)))
     (Json.mkObj [("mode", Json.str "measure"), ("runs", toJson o.runs), ("warmup", toJson o.warmup),
       ("scope", match o.scope with | some s => Json.str s | none => Json.null), ("allocs", Json.bool o.allocs),
       ("core", Json.bool o.core), ("deps", Json.bool o.deps),
@@ -2504,6 +2864,7 @@ structure MdReport where
   calls : Std.HashMap String Float := {}    -- scope name ↦ calls
   time : Std.HashMap String Float := {}     -- scope name ↦ total ns
   compile : Std.HashMap String Float := {}  -- declaration ↦ heartbeats (or ns)
+  /-- a run's wall time, in nanoseconds -/
   wall : Float := 0
 
 /-- A row's function; code without a symbol is reported by address, which
@@ -2513,14 +2874,16 @@ def fnName (j : Json) : String :=
   if f.startsWith "0x" then "(no symbol)" else f
 
 def loadMdReport (path : String) : IO MdReport := do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
+  let j ← Leanprof.Contract.readReport path
   let isElab := (j.getObjVal? "elab" >>= Json.getBool?).toOption.getD false
   let add (m : Std.HashMap String Float) (k : String) (v : Float) := m.insert k (m.getD k 0 + v)
-  let mut r : MdReport := { isElab, heartbeats := str j "unit" == "heartbeats", wall := num j "wall_ns" }
+  -- a run's wall time, in nanoseconds (an elab report's costs are in its `unit`: `compile`)
+  let wall := if isElab then 0 else num j "wall_ns"
+  let mut r : MdReport := { isElab, heartbeats := str j "unit" == "heartbeats", wall }
   for s in getArr j "scopes" do
     if isElab then
       let key := if (str s "key").isEmpty then s!"{str s "name"} {str s "pos"}" else str s "key"
-      r := { r with compile := add r.compile key (num s "total_ns") }
+      r := { r with compile := add r.compile key (num s "total") }
     else
       r := { r with calls := add r.calls (str s "name") (num s "calls"),
                     time := add r.time (str s "name") (num s "total_ns") }
@@ -2627,18 +2990,30 @@ def whyMd (e : Leanprof.Regress.Explanation) (rowsEach : Nat := 5) : String := I
   return "\n".intercalate l.toList
 
 /-- A Markdown summary of two pairs of reports (a run's and an elab's), for a
-pull-request comment. Exits 1 when a metric named by `--fail-on` regressed. -/
+pull-request comment. Exits 1 when a metric named by `--fail-on` regressed, else 2
+when the elab reports cannot be compared (`Leanprof.Regress.elabIncomparable`, as
+`compare` and `html`: the comment says why). -/
 def reportMd (argv : List String) : IO UInt32 := do
   let o ← IO.ofExcept (parseReportMd {} argv)
   unless o.files.size == 2 || o.files.size == 4 do throw <| IO.userError (usageFor "report-md")
   let mut run : Option (MdReport × MdReport) := none
   let mut elabPair : Option (MdReport × MdReport) := none
+  -- the elab reports themselves, for the comparability check and the explanations
+  let mut elabJson : Option (Json × Json) := none
   for i in [0:o.files.size / 2] do
     let b ← loadMdReport o.files[2 * i]!
     let n ← loadMdReport o.files[2 * i + 1]!
     if b.isElab != n.isElab then
       throw <| IO.userError s!"{o.files[2 * i]!} and {o.files[2 * i + 1]!}: one is an elab report and the other is not"
-    if b.isElab then elabPair := some (b, n) else run := some (b, n)
+    if b.isElab then
+      elabPair := some (b, n)
+      elabJson := some (← Leanprof.Contract.readReport o.files[2 * i]!, ← Leanprof.Contract.readReport o.files[2 * i + 1]!)
+    else run := some (b, n)
+  -- two elab reports measured differently (heartbeats and time, times made in parallel and
+  -- one declaration at a time, or a profile leaving some files' times out) are not put side
+  -- by side, as `compare` and `html` refuse them (`Leanprof.Regress.elabIncomparable`): the
+  -- comment says why, and the exit code is 2
+  let notCompared : Option String := elabJson.bind fun (bj, nj) => Leanprof.Regress.elabIncomparable bj nj
   let mut metrics : Array MdMetric := #[]
   let mut timeRow : Option (MdReport × MdReport) := none
   if let some (b, n) := run then
@@ -2662,12 +3037,13 @@ def reportMd (argv : List String) : IO UInt32 := do
       bad := d.filter (fun (k, _, _) => b.calls.contains k && n.calls.contains k),
       rule := "any change in a scope present in both" }
     timeRow := some (b, n)
-  if let some (b, n) := elabPair then
+  if let (some (b, n), none) := (elabPair, notCompared) then
     -- editing one declaration moves its neighbours by a few heartbeats: list
     -- only changes above the regression threshold, and new or removed ones
     let d := (mdDiffs b.compile n.compile).filter fun (k, x, y) =>
       !b.compile.contains k || !n.compile.contains k || (y - x).abs > max (x * 0.01) 1000
-    if b.heartbeats && n.heartbeats then
+    -- measured alike (`notCompared` is none): both in heartbeats, or both in time
+    if b.heartbeats then
       metrics := metrics.push {
         id := "heartbeats", label := "compile heartbeats", isExact := true,
         base := mapSum b.compile, new := mapSum n.compile, fmt := fmtHeartbeats, rows := d,
@@ -2682,17 +3058,14 @@ def reportMd (argv : List String) : IO UInt32 := do
   -- the heartbeat budget: every declaration of the head above it fails, new or not
   let mut budget : Option (Nat × Array Json × Array Json) := none
   if let some n := o.maxHeartbeats then
-    let some (b, h) := elabPair
+    let (some (b, h), some (bj, nj)) := (elabPair, elabJson)
       | throw <| IO.userError "--max-heartbeats needs two elab reports (BASE_ELAB.json NEW_ELAB.json)"
     unless b.heartbeats && h.heartbeats do
       throw <| IO.userError "--max-heartbeats needs elab reports in heartbeats (`leanprof elab --heartbeats`)"
-    let i := if run.isSome then 2 else 0
-    let bj ← IO.ofExcept (Json.parse (← IO.FS.readFile o.files[i]!))
-    let nj ← IO.ofExcept (Json.parse (← IO.FS.readFile o.files[i + 1]!))
     budget := some (n, Leanprof.ElabWhy.overBudget bj n, Leanprof.ElabWhy.overBudget nj n)
   let overBudget := match budget with | some (_, _, h) => !h.isEmpty | none => false
   let mut out : Array String := #[]
-  out := out.push s!"### {o.title}: {if failed.isEmpty && !overBudget then "✅ no regressions" else if failed.isEmpty then "❌ over the heartbeat budget" else "❌ regression"}"
+  out := out.push s!"### {o.title}: {if !failed.isEmpty then "❌ regression" else if overBudget then "❌ over the heartbeat budget" else if notCompared.isSome then "⚠️ compile costs not compared" else "✅ no regressions"}"
   out := out.push ""
   out := out.push "| metric | base | head | change | check |"
   out := out.push "|---|---:|---:|---:|---|"
@@ -2703,6 +3076,8 @@ def reportMd (argv : List String) : IO UInt32 := do
       else if o.failOn.contains m.id then "❌ fail"
       else "⚠️ worse (not enforced)"
     out := out.push s!"| {m.label} | {m.fmt m.base} | {m.fmt m.new} | {fmtChange m.fmt m.base m.new} | {check} |"
+  if let some why := notCompared then
+    out := out.push s!"| compile cost | | | | ⚠️ not compared: {mdProse why} |"
   if let some (b, n) := timeRow then
     out := out.push s!"| time (wall, noisy) | {fmtMs b.wall} | {fmtMs n.wall} | {fmtChange fmtMs b.wall n.wall} | noisy, not checked |"
   if let some (n, bo, ho) := budget then
@@ -2723,8 +3098,8 @@ def reportMd (argv : List String) : IO UInt32 := do
       out := out.push "|---|---|---:|---|---|"
       for sc in ho.toList.take o.top do
         let isNew := !baseKeys.contains (str sc "key")
-        out := out.push (s!"| {mdCode (shorten (str sc "name") 60)} | {mdCode (str sc "pos")} | {fmtHeartbeats (num sc "total_ns")} | " ++
-          s!"{fmtHeartbeats (num sc "elab_ns")} / {fmtHeartbeats (num sc "kernel_ns")} | {if isNew then "new above the budget" else ""} |")
+        out := out.push (s!"| {mdCode (shorten (str sc "name") 60)} | {mdCode (str sc "pos")} | {fmtHeartbeats (num sc "total")} | " ++
+          s!"{fmtHeartbeats (num sc "elab")} / {fmtHeartbeats (num sc "kernel")} | {if isNew then "new above the budget" else ""} |")
       if ho.size > o.top then out := out.push s!"\n… and {ho.size - o.top} more (`leanprof elab --max-heartbeats {n}` lists all)"
       out := out.push ""
       out := out.push "</details>"
@@ -2764,10 +3139,7 @@ def reportMd (argv : List String) : IO UInt32 := do
   -- why: what changed inside each regressed declaration and copy site
   let mut why : Array String := #[]
   if let some m := metrics.find? (·.id == "heartbeats") then
-    if !m.bad.isEmpty then
-      let i := if run.isSome then 2 else 0
-      let bj ← IO.ofExcept (Json.parse (← IO.FS.readFile o.files[i]!))
-      let nj ← IO.ofExcept (Json.parse (← IO.FS.readFile o.files[i + 1]!))
+    if let (false, some (bj, nj)) := (m.bad.isEmpty, elabJson) then
       for e in explainElab bj nj ((m.bad.toList.take o.top).toArray.map (·.1)) do
         why := why.push (whyMd e)
   if let some m := metrics.find? (·.id == "copies") then
@@ -2813,7 +3185,7 @@ def reportMd (argv : List String) : IO UInt32 := do
     lbLines := ["", Leanprof.Interop.leanBenchMarkdown diffs o.threshold]
   let final := out.toList.take introEnd ++ whyLines ++ out.toList.drop introEnd ++ lbLines
   IO.println ("\n".intercalate final)
-  return if failed.isEmpty && !overBudget then 0 else 1
+  return if !failed.isEmpty || overBudget then 1 else if notCompared.isSome then 2 else 0
 
 /-! ## doctor -/
 
@@ -2836,7 +3208,7 @@ def driverStatus : IO (String × String) := do
     if Lean.githash == theirs then return ("bundled", p.toString)
   let pre ← try pure (← IO.Process.output { cmd := "lean", args := #["--print-prefix"] }).stdout.trimAscii.toString
     catch _ => return ("unavailable", "")
-  let dir ← Leanprof.Elab.cachedDriverDir pre theirs
+  let dir ← Leanprof.Elab.driverHelper.cachedDir pre theirs
   let p := dir / Leanprof.Elab.driverExe
   return if ← p.pathExists then ("cached", p.toString) else ("on_first_use", p.toString)
 
@@ -2896,27 +3268,48 @@ def doctor (argv : List String) : IO UInt32 := do
       | .nothing => ("nothing (no lean_exe or lean_lib in the lakefile)", Json.mkObj [("kind", Json.str "nothing")])
     workload := w
     discard <| report "workload" true s!"`leanprof` with no arguments profiles {what}" ""
-  -- an instrumented build left by an interrupted (or `--keep`) run: put the normal one back
-  let mut restored := false
+  -- what an interrupted run of an older leanprof left aside (it built in the project's
+  -- builds; leanprof builds in its own tree now: `buildWithShims`): put back as far as
+  -- that deletes and replaces nothing in a build (`putBackLegacy`)
+  let mut legacy : Option LegacyOutcome := none
+  let mut dep := false
   if isProject then
-    let stashed ← (← workspacePackages).filterM fun p => (stashDir p).isDir
-    let saved ← if ← savedDir.isDir then
-        pure ((← savedDir.readDir).filterMap fun e =>
-          if e.fileName.endsWith ".trace" || e.fileName.endsWith ".hash" || e.fileName.endsWith ".rsp" then none
-          else some e.fileName)
-      else pure #[]
-    if stashed.isEmpty && saved.isEmpty then
-      discard <| report "normal_build" true "no instrumented build left in .lake/build" ""
+    match ← dependsOnLeanprof.toBaseIO with
+    | .ok d => dep := d
+    | .error e =>
+      discard <| report "lake_workspace" false s!"Lake could not load the workspace: {e}"
+        "fix what `lake env` reports, then run `leanprof doctor` again"
+    if ← legacyLeft then
+      let o ← putBackLegacy
+      legacy := some o
+      let dirs ← o.builds.mapM shownPath
+      let back := s!"an interrupted run of an older leanprof had set aside files of {", ".intercalate dirs.toList}: " ++
+        s!"{o.putBack} put back where their place was empty, {o.same} already there"
+      let unrecorded := "what it compiled where there was no normal file is in no record, and stays"
+      if o.differ.isEmpty then
+        discard <| report "normal_build" true s!"{back}; {unrecorded}" ""
+      else
+        let (place, copy) := o.differ[0]!
+        let left ← o.stashesLeft.mapM shownPath
+        discard <| report "normal_build" false
+          (s!"{back}; {o.differ.size} place(s) hold something else than the file set aside for them " ++
+            s!"(first {← shownPath place}, set aside in {← shownPath copy}): an instrumented object of that run, " ++
+            "or a later build's. No record says which, so leanprof replaces and deletes neither; " ++ unrecorded)
+          (s!"if a plain `lake build` fails to link, or its program writes leanprof reports, run `lake clean` " ++
+            s!"in the package and build again; `leanprof doctor` then drops the copies its build made again, " ++
+            s!"and {", ".intercalate left.toList}, which hold only what was set aside, can go")
     else
-      restoreObjects
-      for exe in saved do restoreExe exe (removeUnsaved := false)
-      restored := true
-      discard <| report "normal_build" true (s!"an interrupted or --keep run had left instrumented objects in {stashed.size} " ++
-        s!"package(s){if saved.isEmpty then "" else s!" and {", ".intercalate saved.toList}"}: the normal build is back") ""
-  let dep ← (pure (← ((".lake" : FilePath) / "packages" / "leanprof").pathExists) <||>
-    (do return (← IO.FS.realPath (← packageRoot)) == (← IO.FS.realPath (← IO.currentDir))))
-  discard <| report "depends_on_leanprof" true (if dep then "project depends on leanprof (profile!, #leanprof, test assertions available)"
-    else "project does not depend on leanprof (run/sample/elab still work; add it for profile! and #leanprof)") ""
+      discard <| report "normal_build" true "nothing set aside by an older leanprof" ""
+    -- leanprof's own build tree: kept between runs, and as large as the builds it copies
+    let own ← ownBuildRoot
+    if ← own.isDir then
+      let du ← try some <$> IO.Process.output { cmd := "du", args := #["-sk", own.toString], stdin := .null }
+        catch _ => pure none
+      let kib := ((du.map (·.stdout)).getD "" |>.splitOn "\t").headD "" |>.trimAscii.toString.toNat?
+      discard <| report "leanprof_build" true
+        (s!"leanprof's instrumented builds are in {← shownPath own}" ++
+          (match kib with | some k => s!" ({k / 1024} MiB)" | none => "") ++
+          ", next to the project's, which leanprof only reads; delete it freely") ""
   -- leanprof's own files
   let root ← packageRoot
   let filesOk ← report "leanprof_files" (← (root / "scripts" / "leanprof-cc").pathExists) s!"leanprof files at {root}"
@@ -2998,6 +3391,14 @@ def doctor (argv : List String) : IO UInt32 := do
     let probesWhy := if !isProject then "not a Lake project" else if !leanOk || !lakeOk then "Lean or Lake not found"
       else if !ccOk then "the C compiler cannot build leanprof's runtime" else "leanprof's files are missing"
     let t := targets.getD {}
+    let legacyJson ← match legacy with
+      | none => pure Json.null
+      | some o => do pure <| Json.mkObj [
+          ("build_dirs", Json.arr (← o.builds.mapM fun d => return Json.str (← shownPath d))),
+          ("put_back", toJson o.putBack), ("already_there", toJson o.same),
+          ("differ", Json.arr (← o.differ.mapM fun (p, c) => do
+            return Json.mkObj [("path", Json.str (← shownPath p)), ("set_aside", Json.str (← shownPath c))])),
+          ("left", Json.arr (← o.stashesLeft.mapM fun d => return Json.str (← shownPath d)))]
     let doc := Json.mkObj [("schema", Leanprof.Contract.schema "doctor"), ("leanprof", Json.str "doctor"),
       ("leanprof_version", Json.str Leanprof.Contract.leanprofVersion), ("ok", Json.bool (n == 0)), ("problems", toJson n),
       ("lean", Json.mkObj [("found", Json.bool leanOk), ("version", Json.str (firstLine lean)),
@@ -3009,7 +3410,8 @@ def doctor (argv : List String) : IO UInt32 := do
         ("executables", toJson t.exes), ("libraries", toJson t.libs),
         ("test_driver", match t.testDriver with | some d => Json.str d | none => Json.null),
         ("default_workload", workload), ("depends_on_leanprof", Json.bool dep),
-        ("restored_instrumented_build", Json.bool restored)]),
+        ("restored_instrumented_build", Json.bool legacy.isSome),
+        ("legacy_set_aside", legacyJson)]),
       ("tools", Json.mkObj [("cc", Json.bool ccOk), ("clang_auto", Json.bool clangOk), ("samply", samplyJson),
         ("perf", perfJson), ("objcopy", match objcopy with | some o => Json.str o | none => Json.null)]),
       ("self_check", selfCheck),
@@ -3064,15 +3466,13 @@ def statCmd (argv : List String) : IO UInt32 := do
   -- launched once first, without running it (leanprof's runtime exits at
   -- load), so the time below is that of a warm start
   let env ← instrumentedEnv exe opts env
-  let bin := (← absPath (exePath exe)).toString
+  let bin := (← instrumentedExe exe).toString
   let l0 ← IO.monoNanosNow
   let launchRc ← try spawnWait bin #[] (env.push ("LEANPROF_LAUNCH_ONLY", some "1")) (opts.cwd.map (·))
     catch _ => pure 1
   let firstLaunch := (← IO.monoNanosNow) - l0
   let t0 ← IO.monoNanosNow
-  let code ← try spawnWait bin opts.args env (opts.cwd.map (·))
-    finally
-      unless opts.keep do cleanupInstrumented exe
+  let code ← spawnWait bin opts.args env (opts.cwd.map (·))
   let outside := (← IO.monoNanosNow) - t0
   publishReport json
   unless ← (json : FilePath).pathExists do
@@ -3234,21 +3634,23 @@ def statFindings (exe : String) (args : Array String) : IO (Array String × Arra
 
 /-- Findings of a compile-time report: the costliest declarations. -/
 def elabFindings : IO (Array String × Array (String × String)) := do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile ((".lake" : FilePath) / "leanprof" / "elab.json")))
-  let total := (getArr j "files").foldl (fun s f => s + num f "total_ns") 0
-  let decls := (getArr j "scopes").qsort (num · "total_ns" > num · "total_ns")
+  let j ← Leanprof.Contract.readReport ((".lake" : FilePath) / "leanprof" / "elab.json")
+  let fmtAmt (x : Float) : String :=
+    if str j "unit" == "heartbeats" then s!"{fmtHeartbeats x} heartbeats" else fmtTime x
+  let total := (getArr j "files").foldl (fun s f => s + num f "total") 0
+  let decls := (getArr j "scopes").qsort (num · "total" > num · "total")
   let mut findings : Array String := #[]
   for d in decls.toList.take 3 do
-    let x := num d "total_ns"
+    let x := num d "total"
     if x <= 0 then continue
-    let phases := [("elaboration", num d "elab_ns"), ("kernel", num d "kernel_ns"),
-      ("compiler", num d "compile_ns"), ("linters", num d "lint_ns")]
+    let phases := [("elaboration", num d "elab"), ("kernel", num d "kernel"),
+      ("compiler", num d "compile"), ("linters", num d "lint")]
     let (ph, px) := phases.foldl (fun b p => if p.2 > b.2 then p else b) ("", 0)
     let name := str d "name"
     let name := if name.length > 60 then (name.take 60).toString ++ "…" else name
-    findings := findings.push (s!"{fmtTime x}{if total > 0 then s!" ({fmt2 (x / total * 100)}%)" else ""} in {name} " ++
+    findings := findings.push (s!"{fmtAmt x}{if total > 0 then s!" ({fmt2 (x / total * 100)}%)" else ""} in {name} " ++
       s!"({str d "pos"}), {fmt2 (if x > 0 then px / x * 100 else 0)}% {ph}")
-  let slowest := (getArr j "files").qsort (num · "total_ns" > num · "total_ns")
+  let slowest := (getArr j "files").qsort (num · "total" > num · "total")
   let file := (slowest[0]?.map (str · "file")).getD "FILE.lean"
   return (findings, #[
     (s!"leanprof elab --heartbeats {shellQuote file}", "exact (heartbeats, nearly the same on every run) for the slowest file"),

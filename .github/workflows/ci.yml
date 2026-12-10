@@ -112,9 +112,12 @@ jobs:
           grep -q '"function":"Array.append","symbol":"[^"]*","scope":"appendShared","where":"[^"]*/src/lean/Init/Data/Array/Basic.lean:[0-9]*","kind":"Array","copies":500,' core.json
           # references renamed, nothing defined under the shims' names, the runtime untouched
           lib=$(ls -d .lake/leanprof/core/*/ | head -1)
-          nm "$lib/libInit.a" | grep -Eq ' U _?leanprof_array_push$'
-          if nm "$lib/libInit.a" | grep -Eq ' U _?lean_array_push$'; then exit 1; fi
-          if nm "$lib/libInit.a" "$lib/libLean.a" | grep -Eq ' [TDS] _?leanprof_'; then exit 1; fi
+          # nm's whole output first: `nm | grep -q` under pipefail fails when
+          # grep stops at the first match and nm is killed writing (SIGPIPE)
+          init=$(nm "$lib/libInit.a"); both=$(nm "$lib/libInit.a" "$lib/libLean.a")
+          grep -Eq ' U _?leanprof_array_push$' <<<"$init"
+          if grep -Eq ' U _?lean_array_push$' <<<"$init"; then exit 1; fi
+          if grep -Eq ' [TDS] _?leanprof_' <<<"$both"; then exit 1; fi
           test ! -e "$lib/libleanrt.a"
           # measure --core: the copies inside libInit count, and judge will not
           # compare a --core summary with a plain one
@@ -224,6 +227,12 @@ jobs:
           if lake exe leanprof report-md --fail-on bogus small.json large.json; then echo "expected an error"; exit 1; fi
       - name: Why a regression happened (Tests/Regress, golden report-md)
         run: python3 scripts/regress-check.py
+      - name: elab --counts on a package with warningAsError (counts kept, or why not)
+        run: python3 scripts/counts-check.py .lake/build/bin/leanprof
+      - name: elab times each declaration's own work (no wait for a worker thread)
+        run: python3 scripts/elab-time-check.py .lake/build/bin/leanprof
+      - name: The installer warns when the release it fetches is older than the documentation
+        run: python3 scripts/install-check.py .lake/build/bin/leanprof
       - name: Autoresearch demo (measure and judge)
         run: sh research/demo/run.sh
       - name: leanprof fix end to end (KEEP, DISCARD, refusals, hooks, TERM, dry run, dirty tree)
@@ -368,7 +377,7 @@ jobs:
           d = json.load(open('proj2.json'))
           for f in d['files']:
               if f['module'] == 'Leanprof.Editor':
-                  f['total_ns'] *= 1.5
+                  f['total'] *= 1.5
           json.dump(d, open('proj3.json', 'w'))
           PY
           if lake exe leanprof compare proj1.json proj3.json; then echo "expected a regression"; exit 1; fi
@@ -382,6 +391,8 @@ jobs:
           NODE_PATH="$RUNNER_TEMP/jsdom/node_modules" node scripts/check-html-view.js proj-cmp.html --compare --module Leanprof/Editor.lean
           # identical terms and tactics, and the same ones in other declarations, compared one to one
           NODE_PATH="$RUNNER_TEMP/jsdom/node_modules" python3 scripts/check-html-ranges.py .lake/build/bin/leanprof
+          # compile-time reports measured differently, or leaving files' times out: not compared, as compare refuses them
+          NODE_PATH="$RUNNER_TEMP/jsdom/node_modules" python3 scripts/check-html-incomparable.py .lake/build/bin/leanprof
       - name: Memory of compilation (leanprof build-memory)
         run: sh scripts/build-memory-check.sh
       - name: Sampling (macOS)
@@ -455,7 +466,7 @@ jobs:
       - name: Build tests and examples
         run: |
           lake build tests copybug tasks taskchains server corecopies stress
-          if [ "$SAN" != none ]; then nm .lake/build/bin/copybug | grep -Eq '__(asan|tsan)_'; fi
+          if [ "$SAN" != none ]; then grep -Eq '__(asan|tsan)_' <<<"$(nm .lake/build/bin/copybug)"; fi
       - name: Tests
         run: .lake/build/bin/tests
       - name: Examples

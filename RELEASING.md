@@ -12,6 +12,40 @@ Code extension, and creates a GitHub release with both archives, the
 [CHANGELOG.md](CHANGELOG.md) as notes. Reservoir picks up version tags
 (`v` followed by a digit) on its own.
 
+## The next release (0.2.0)
+
+v0.1.0 is the only release, and it predates `leanprof build-memory`: the
+README documents the command, but the binary `scripts/install.sh` fetches by
+default does not have it (only `install.sh --source` does; issue #6). Cut
+0.2.0 soon; until then the latest release lags the documented commands, and
+`install.sh` says so when it installs it (it compares the release's
+`leanprof help` with the commands it lists as documented, `documented=` in
+the script, which `scripts/install-check.py` keeps equal to this revision's).
+It must include:
+
+- `build-memory` (`leanprof build-memory`, and the driver's `--memory` mode
+  it runs), checked on the installed archive: `leanprof build-memory --help`
+  prints its usage (v0.1.0 says "`build-memory` is neither a command nor an
+  executable of this project"), and `export-radar`, which came after it;
+- the fixes in the Unreleased section of [CHANGELOG.md](CHANGELOG.md) from
+  profiling a large Lean 4.34.1 project (#3, #4, #5, #7, #8, #9), with the
+  driver built from this source (`--sequential`, the counting options);
+- the schema changes those fixes made, called out in the release notes:
+  `elab.json` version 4 (schema `leanprof.elab` version 2: costs named
+  `total`, `elab`, `kernel`, `compile`, `lint`, in the report's `unit`;
+  version 3 is still read) and `static.json` schema version 2 (a caller's
+  `runtime.copies` no longer includes its callee's; those are
+  `runtime.inherited`). Time reports (`elab` without `--heartbeats`) of
+  0.1.0 measured declarations in parallel and are not comparable with
+  0.2.0's: `compare` refuses them (exit code 2, `comparable: false` in
+  `compare --json`) and so does `elab --since-last`. `elab.json` also has
+  `times_missing` (and `sequential`, `times_missing` per file), and
+  `doctor --json` has `legacy_set_aside` (what an older leanprof set
+  aside: put back, already there, and the places left as they are).
+
+The version is 0.2.0, not 0.1.1: there are new commands and schema
+versions. Remove this section when the release is out.
+
 ## Dry run
 
 The same workflow runs without publishing anything on every push that

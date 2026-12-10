@@ -72,7 +72,7 @@ profile_side() {
     local files=() f
     for f in $LP_ELAB_FILES; do [ -f "$f" ] && files+=("$f"); done
     if [ ${#files[@]} = 0 ]; then
-      echo '{"version":3,"elab":true,"unit":"heartbeats","wall_ns":0,"scopes":[],"copies":[]}' > "$out/$side-elab.json"
+      echo '{"version":4,"schema":{"name":"leanprof.elab","version":2},"elab":true,"unit":"heartbeats","total":0,"scopes":[],"copies":[]}' > "$out/$side-elab.json"
     else
       local eflags=()
       [ "$LP_EXPLAIN" = true ] && eflags=(--counts)
@@ -96,6 +96,7 @@ if [ -z "$title" ]; then
 fi
 report="$out/report.md"
 regressed=false
+not_compared=false
 if [ $head_ok != true ]; then
   printf '### %s: ❌ head could not be profiled\n\nSee the workflow log.\n' "$title" > "$report"
   echo "head-failed=true" >> "$GITHUB_OUTPUT"
@@ -120,9 +121,13 @@ else
     budget=(--max-heartbeats "$LP_MAX_HB")
   fi
   "$lp" report-md --fail-on "$LP_FAIL_ON" --title "$title" ${why[@]+"${why[@]}"} ${budget[@]+"${budget[@]}"} "${pairs[@]}" > "$report"
-  case $? in
+  rc=$?
+  case $rc in
     0) ;;
     1) regressed=true ;;
+    # the comment is written, and says why base and head cannot be compared (measured differently)
+    2) grep -q "not compared" "$report" 2>/dev/null || fail "leanprof report-md failed (is fail-on valid? $LP_FAIL_ON)"
+       not_compared=true ;;
     *) fail "leanprof report-md failed (is fail-on valid? $LP_FAIL_ON)" ;;
   esac
 fi
@@ -143,3 +148,5 @@ cat "$report"
 
 echo "report=$report" >> "$GITHUB_OUTPUT"
 echo "regressed=$regressed" >> "$GITHUB_OUTPUT"
+[ $not_compared = true ] && fail "base and head were measured differently, so they were not compared (see the report)"
+exit 0

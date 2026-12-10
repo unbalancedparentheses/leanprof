@@ -95,14 +95,21 @@ when there is one), each flag says what the run saw:
 
 | status | meaning |
 |---|---|
-| `confirmed at run time: N copies, B bytes` | the function with the update copied shared values N times in the run |
+| `confirmed at run time: N copies, B bytes` | the flag's own function copied shared values N times in the run: the function with the update, or for a flag found in a caller, the caller itself (where the C compiler inlined the update) |
+| `inherited: N copies, B bytes, counted in F` | a flag found in a caller: the run counted the copies in `F`, the function with the update it calls, and none in the caller |
 | `ran: N copies of a constant only` | it copied, but only constants |
 | `ran, no copies counted` | it ran (report of `run --auto`) and copied nothing: the flagged path did not run, or the flag is wrong |
 | `never ran` | it did not run (report of `run --auto`, which times every function) |
 | `no copies counted` | the report has no copies for it, and says nothing about whether it ran (a report without `--auto`) |
 
 A report counts copies per function, not per update, so a function with two
-flags gets the same counts on both. An update inside `Array.append` is in
+flags gets the same counts on both. Nor does it say which caller made a
+function copy: when two callers keep a reference to what the same function
+updates, both are flagged and both show its copies as inherited, labelled
+so, and the summary counts them once, at the function that copied
+(`copying_functions`, `copies_confirmed` in the JSON). Before, each caller
+showed them as its own (`readPinned` and `checkStep` each "confirmed" the
+117 copies of `Sha256.pad` they both call). An update inside `Array.append` is in
 Lean's precompiled library: `leanprof run --core` counts its copies, a plain
 run does not.
 

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://lambdaclass.github.io/leanprof/schemas/elab.schema.json",
   "title": "leanprof elab report",
-  "description": "Compile cost per line and declaration (`leanprof elab`): nanoseconds, or heartbeats when `unit` is `heartbeats`.",
+  "description": "Compile cost per line and declaration (`leanprof elab`). Every cost (`total`, `elab`, `kernel`, `compile`, `lint`, and the `amount` of operations) is in the report's `unit`: nanoseconds (`ns`) or heartbeats (`heartbeats`). Fields named `*_ns` are always nanoseconds. Version 4 (schema version 2) renamed version 3's `total_ns`, `elab_ns`, `kernel_ns`, `compile_ns`, `lint_ns`, top-level `wall_ns` and `two_pass.pass1_ranking`'s `total_ns`, which held heartbeats in heartbeat mode; leanprof reads version 3 files by renaming them.",
   "type": "object",
   "properties": {
     "schema": {
@@ -10,11 +10,14 @@
       "properties": {
         "name": {
           "const": "leanprof.elab"
+        },
+        "version": {
+          "const": 2
         }
       }
     },
     "version": {
-      "const": 3
+      "const": 4
     },
     "elab": {
       "const": true
@@ -28,8 +31,9 @@
         "heartbeats"
       ]
     },
-    "wall_ns": {
-      "type": "number"
+    "total": {
+      "type": "number",
+      "description": "the sum of the files' `total`, in `unit`"
     },
     "scopes": {
       "type": "array",
@@ -45,30 +49,36 @@
           "key": {
             "type": "string"
           },
-          "total_ns": {
-            "type": "number"
+          "total": {
+            "type": "number",
+            "description": "compile cost, in `unit`"
           },
-          "elab_ns": {
-            "type": "number"
+          "elab": {
+            "type": "number",
+            "description": "elaboration, in `unit`"
           },
-          "kernel_ns": {
-            "type": "number"
+          "kernel": {
+            "type": "number",
+            "description": "kernel checking, in `unit`"
           },
-          "compile_ns": {
-            "type": "number"
+          "compile": {
+            "type": "number",
+            "description": "the compiler, in `unit`"
           },
-          "lint_ns": {
-            "type": "number"
+          "lint": {
+            "type": "number",
+            "description": "linters, in `unit`"
           },
           "seq": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "the command's order in its file, for the timeline"
           }
         },
         "required": [
           "name",
           "pos",
-          "total_ns"
+          "total"
         ]
       }
     },
@@ -86,17 +96,38 @@
           "key": {
             "type": "string"
           },
-          "total_ns": {
-            "type": "number"
+          "total": {
+            "type": "number",
+            "description": "compile cost, in `unit`"
           },
           "errors": {
             "type": "integer",
             "minimum": 0
+          },
+          "wall_ns": {
+            "type": "number",
+            "description": "the wall time of the file's driver (or `lean`) process, nanoseconds in either unit"
+          },
+          "counts": {
+            "type": "boolean",
+            "description": "`--counts` given and this file's counts are in the report"
+          },
+          "counts_missing": {
+            "type": "string",
+            "description": "why this file has no counts although `--counts` was given (\"\" otherwise)"
+          },
+          "sequential": {
+            "type": "boolean",
+            "description": "times: this file's declarations were elaborated one at a time (false with heartbeats, and when the file turned `Elab.async` back on: see `times_missing`)"
+          },
+          "times_missing": {
+            "type": "string",
+            "description": "why this file's declarations were elaborated in parallel in a time profile, so none of them is in `scopes`, `ranges` or `tactics` (\"\" otherwise)"
           }
         },
         "required": [
           "file",
-          "total_ns"
+          "total"
         ]
       }
     },
@@ -238,10 +269,59 @@
       }
     },
     "counts": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "`--counts` was given and this mode records counts (not `--compact`, not `--no-defs`)"
+    },
+    "counts_missing": {
+      "type": "array",
+      "description": "`--counts` given and no counts recorded for some files: each reason once, with its files",
+      "items": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "reason",
+          "files"
+        ]
+      }
+    },
+    "sequential": {
+      "type": "boolean",
+      "description": "every file's declarations were elaborated one at a time (`Elab.async` off), so each time is the declaration's own work. False with heartbeats (Lean's parallel elaboration), and when a file elaborated in parallel all the same (`times_missing`)"
+    },
+    "times_missing": {
+      "type": "array",
+      "description": "times: files whose declarations were elaborated in parallel all the same (the file turned `Elab.async` back on): each reason once, with its files. None of their declarations is reported",
+      "items": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "reason",
+          "files"
+        ]
+      }
     },
     "tc_tree": {
-      "description": "Merged type-class synthesis call tree (`Meta.synthInstance` / `.apply`), with failed backtracking cost (`fv`).",
+      "description": "Merged type-class synthesis call tree (`Meta.synthInstance` / `.apply`): each node's inclusive cost `v` and failed backtracking cost `fv`, in `unit`. Zero for files whose times are not reported (`times_missing`); `calls` and `fails` are kept.",
       "type": "object",
       "required": [
         "n",
@@ -252,10 +332,12 @@
           "type": "string"
         },
         "v": {
-          "type": "number"
+          "type": "number",
+          "description": "inclusive cost, in `unit`"
         },
         "fv": {
-          "type": "number"
+          "type": "number",
+          "description": "cost of failed attempts, in `unit`"
         },
         "calls": {
           "type": "integer",
@@ -289,14 +371,37 @@
         },
         "pass1_ns": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "wall-clock time of pass 1, always nanoseconds"
         },
         "pass2_ns": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "wall-clock time of pass 2, always nanoseconds"
         },
         "pass1_ranking": {
-          "type": "array"
+          "type": "array",
+          "description": "pass 1's 20 costliest declarations",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pos": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "total": {
+                "type": "number",
+                "description": "compile cost, in `unit`"
+              }
+            },
+            "required": [
+              "pos",
+              "name",
+              "total"
+            ]
+          }
         }
       }
     },
@@ -327,7 +432,7 @@
     "version",
     "elab",
     "unit",
-    "wall_ns",
+    "total",
     "scopes",
     "files"
   ]

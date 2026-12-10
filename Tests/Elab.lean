@@ -1,4 +1,5 @@
 import LeanprofElab
+import LeanprofLakeBuilds
 
 /-! Tests of `leanprof elab`'s trace reading (LeanprofElab.lean), on traces in
 the format `lean --json -Dtrace.profiler=true` prints. -/
@@ -65,6 +66,56 @@ def summary (a : Acc) : String :=
     sorted (a.consts.toArray.map fun (k, c) => s!"{k} {c.kind} {c.cost} {c.count} {c.sites.size} {sorted (c.diag.toArray.map toString)}"),
     sorted (a.lines.toArray.map fun (k, c) => s!"{k} {c.total} {c.elaboration} {c.name} {c.top} {c.consts.size}"))
 
+/-- A heartbeat report of version 3, whose `*_ns` fields held heartbeats (issue #7). -/
+def v3 : Lean.Json := Lean.Json.parse ("{\"version\":3,\"elab\":true,\"unit\":\"heartbeats\",\"wall_ns\":5000," ++
+  "\"scopes\":[{\"name\":\"theorem t\",\"pos\":\"F.lean:1\",\"total_ns\":5000,\"elab_ns\":4000," ++
+  "\"kernel_ns\":1000,\"compile_ns\":0,\"lint_ns\":0,\"seq\":0,\"top\":[{\"op\":\"simp\",\"amount\":300}]}]," ++
+  "\"files\":[{\"file\":\"F.lean\",\"total_ns\":5000,\"elab_ns\":4000,\"kernel_ns\":1000,\"compile_ns\":0," ++
+  "\"lint_ns\":0,\"wall_ns\":2000000000}]," ++
+  -- what version 3 gained late (`seq`, `tc_tree`, `--two-pass`): read the same way
+  "\"tc_tree\":{\"n\":\"type-class synthesis\",\"v\":10,\"fv\":2,\"calls\":1,\"fails\":0}," ++
+  "\"two_pass\":{\"enabled\":true,\"pass1_files\":1,\"pass2_files\":[\"F.lean\"],\"pass1_ns\":7,\"pass2_ns\":9," ++
+  "\"pass1_ranking\":[{\"pos\":\"F.lean:1\",\"name\":\"theorem t\",\"total_ns\":5000}]}}") |>.toOption.get!
+
+open Leanprof.Contract in
+/-- Reports of other versions: version 3 read under version 4's names, version 4 as is,
+anything else refused with a message that says what to do. -/
+def upgrade (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat IO Unit := do
+  let n (j : Lean.Json) (k : String) : Option Nat := (j.getObjValAs? Nat k).toOption
+  let keys (j : Lean.Json) : List String := match j with
+    | .obj kvs => kvs.toArray.toList.map (·.1)
+    | _ => []
+  match upgradeReport v3 with
+  | .error e => check "elab: a version-3 report is read" false e
+  | .ok j =>
+    let s := ((j.getObjValAs? (Array Lean.Json) "scopes").toOption.getD #[])[0]!
+    let f := ((j.getObjValAs? (Array Lean.Json) "files").toOption.getD #[])[0]!
+    let top := ((s.getObjValAs? (Array Lean.Json) "top").toOption.getD #[])[0]!
+    check "elab: a version-3 report is read under version 4's names, nothing left in a *_ns field but nanoseconds"
+      (n j "version" == some elabReportVersion && n j "total" == some 5000 && n s "total" == some 5000 &&
+        n s "elab" == some 4000 && n s "kernel" == some 1000 && n f "total" == some 5000 && n f "elab" == some 4000 &&
+        n f "wall_ns" == some 2000000000 && n top "amount" == some 300 &&
+        (keys j ++ keys s ++ keys f).all (fun k => !k.endsWith "_ns" || k == "wall_ns") && !(keys j).contains "wall_ns" &&
+        (j.getObjVal? "schema").toOption == some (schema "elab" elabSchemaVersion))
+      j.compress
+    let tp := (j.getObjVal? "two_pass").toOption.getD .null
+    let rank := ((tp.getObjValAs? (Array Lean.Json) "pass1_ranking").toOption.getD #[])[0]!
+    let tc := (j.getObjVal? "tc_tree").toOption.getD .null
+    check "elab: a version-3 report's `seq`, `tc_tree` and `--two-pass` ranking are read, the ranking's cost as `total`"
+      (n s "seq" == some 0 && n tc "v" == some 10 && n tc "fv" == some 2 && n rank "total" == some 5000 &&
+        !(keys rank).contains "total_ns" && n tp "pass1_ns" == some 7 && n tp "pass2_ns" == some 9)
+      j.compress
+    check "elab: a version-4 report is read as it is" (match upgradeReport j with | .ok k => k == j | .error _ => false) ""
+  let refused (v : Nat) (says : String) : Bool := match upgradeReport (v3.setObjVal! "version" (Lean.toJson v)) with
+    | .error e => (e.splitOn says).length > 1
+    | .ok _ => false
+  check "elab: a report newer than this leanprof is refused, saying to update"
+    (refused (elabReportVersion + 1) "update leanprof") ""
+  check "elab: a report older than version 3 is refused, saying to profile again" (refused 2 "profile again") ""
+  check "elab: reports of other commands are not touched"
+    (let run := Lean.Json.mkObj [("version", Lean.toJson 3), ("wall_ns", Lean.toJson 7)]
+     match upgradeReport run with | .ok k => k == run | .error _ => false) ""
+
 def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat IO Unit := do
   let nodes := parseTrace sample
   check "elab: untimed unfold and simp lines are part of the tree"
@@ -116,6 +167,24 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
   let a := a.addMessage "F.lean" 1 (msg "[Elab.command] [7] ✅️ def c := 1" 30)
   check "elab: a command and the command it expands into are not counted twice"
     (near a.grand 111 && near ((a.lines.get? "F.lean:3").map (·.total) |>.getD 0) 111) s!"grand={a.grand}"
+  -- issue #8: kernel work inside elaboration (`decide +kernel`) is kernel work in the
+  -- columns, as in the kinds view; the compiler's column has what runs under it; an
+  -- `Elab.async` task's own time is elaboration in both
+  let k := ({ files := #[("F.lean", {})] } : Acc).addMessage "F.lean" 1
+    (msg "[Elab.command] [1000] ✅️ theorem big : 2 + 2 = 4 := by decide +kernel\n  [Elab.step] [900] ✅️ decide +kernel\n    [Meta.whnf] [100] ✅️ x\n    [Kernel] [700] ✅️ typechecking declarations [_proof_1]" 0)
+  let k := k.addMessage "F.lean" 1 (msg "[Elab.async] [60] ✅️ big\n  [Kernel] [50] ✅️ typechecking declarations [big]" 0)
+  let k := k.addMessage "F.lean" 1 (msg "[Elab.async] [300] ✅️ compiling\n  [Compiler] [250] ✅️ compiler\n    [Compiler.simp] [100] ✅️ simp\n    [Meta.whnf] [40] ✅️ y\n  [Meta.isDefEq] [20] ✅️ z" 0)
+  let line := (k.lines.get? "F.lean:3").getD {}
+  let file := (k.files[0]?.map (·.2)).getD {}
+  check "elab: the kernel column is the Kernel kind, kernel work inside a tactic included"
+    (near line.kernel 750 && near file.kernel 750 && near (k.byClass.getD "Kernel" 0) 750) s!"line={line.kernel} file={file.kernel}"
+  check "elab: the compiler column is its passes and what they run"
+    (near line.compile 250 && near file.compile 250 && near ((k.byClass.getD "Compiler" 0) + (k.byClass.getD "Compiler.simp" 0)) 210)
+    s!"compile={line.compile}"
+  check "elab: the phases add up to the total"
+    (near (line.elaboration + line.kernel + line.compile + line.lint) line.total && near line.total 1360 &&
+      near (file.elaboration + file.kernel + file.compile + file.lint) file.total && near line.elaboration 360)
+    s!"{line.elaboration} {line.kernel} {line.compile} {line.lint} {line.total}"
   -- exact source ranges: the driver's source nodes (a tactic sequence, a tactic whose
   -- macro expansion has its range, a term nested on the same line)
   check "elab: a source node's description"
@@ -129,12 +198,31 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
   let flags ← sharedLibFlags ((← Lean.findSysroot) / "lib" / "lean")
   check "elab: a driver is linked against Lean's core shared libraries"
     (flags.contains "-lleanshared" && flags.contains "-lInit_shared" && !flags.contains "-lLake_shared") s!"{flags}"
-  let d1 ← cachedDriverDir "/a/lean" "0123456789abcdef"
-  let d2 ← cachedDriverDir "/b/lean" "0123456789abcdef"
-  let d3 ← cachedDriverDir "/a/lean" "0123456789abcdef"
+  let d1 ← driverHelper.cachedDir "/a/lean" "0123456789abcdef"
+  let d2 ← driverHelper.cachedDir "/b/lean" "0123456789abcdef"
+  let d3 ← driverHelper.cachedDir "/a/lean" "0123456789abcdef"
   check "elab: drivers are cached by Lean commit and directory"
     (d1 == d3 && d1 != d2 && (d1.fileName.getD "").startsWith "0123456789ab-" && d1.parent.bind (·.fileName) == some "drivers")
     s!"{d1} {d2}"
+  -- where each package builds: the project's Lake says, through `leanprof-lake-builds`
+  if let some disk ← (try some <$> IO.FS.readFile "LeanprofLakeHelper.lean" catch _ => pure none) then
+    check "lake builds: the helper source compiled into the command is LeanprofLakeHelper.lean"
+      (Leanprof.LakeBuilds.helperSource == disk) ""
+  let lb ← Leanprof.LakeBuilds.helper.cachedDir "/a/lean" "0123456789abcdef"
+  check "lake builds: the helper is cached apart from the drivers, linked against Lake"
+    (lb.parent.bind (·.fileName) == some "lake-builds" && Leanprof.LakeBuilds.helper.libs == #["Lake_shared"]) s!"{lb}"
+  let line (root : Bool) (dir build ir bin : String) (name := "p") : String :=
+    s!"\{\"root\":{root},\"name\":\"{name}\",\"dir\":\"{dir}\",\"build_dir\":\"{build}\",\"ir_dir\":\"{ir}\",\"bin_dir\":\"{bin}\"}"
+  let out := line false "/p/../dep" "/p/../dep/out" "/p/../dep/out/ir" "/p/../dep/out/bin" "leanprof" ++ "\n" ++
+    line true "/p" "/p/bld" "/p/bld/ir" "/p/bld/artifacts/bin" ++ "\n"
+  check "lake builds: each package's buildDir and name as Lake says, root first, paths without `..`"
+    ((Leanprof.LakeBuilds.parse out).toOption == some #[{ dir := "/p/bld", bin := "/p/bld/artifacts/bin", root := true, name := "p" },
+      { dir := "/dep/out", bin := "/dep/out/bin", root := false, name := "leanprof" }])
+    s!"{repr (Leanprof.LakeBuilds.parse out |>.toOption)}"
+  check "lake builds: objects outside the buildDir, a buildDir that is the package, no root: refused"
+    ((Leanprof.LakeBuilds.parse (line true "/p" "/p/bld" "/p/ir" "/p/bld/bin")).toOption.isNone &&
+     (Leanprof.LakeBuilds.parse (line true "/p" "/p" "/p/ir" "/p/bin")).toOption.isNone &&
+     (Leanprof.LakeBuilds.parse (line false "/p" "/p/bld" "/p/bld/ir" "/p/bld/bin")).toOption.isNone) ""
   check "elab: a command named without the `set_option … in` and `open … in` before it"
     (dropInPrefix "set_option maxHeartbeats 400000 in open Foo Bar in theorem t : True := trivial" ==
       "theorem t : True := trivial" && dropInPrefix "open Foo" == "open Foo" &&
@@ -257,6 +345,7 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
       s!"grand={a.grand} errors={← errors.get}"
     check s!"elab: descriptions that are never reported are not kept ({chunk}-byte reads)"
       ((← kept.get) * 4 < big.utf8ByteSize) s!"kept={← kept.get} of {big.utf8ByteSize}"
+  upgrade check
   -- type-class synthesis flame tree (`tc_tree`): nested subgoals and failed backtracking cost
   let tcTrace := "[Elab.command] [0.020000] ✅️ def x := a + b
   [Meta.synthInstance] [0.012000] ✅️ HAdd Nat Nat Nat ↦ instHAdd

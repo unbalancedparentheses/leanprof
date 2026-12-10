@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Leanprof.Contract
 
 /-!
 # Ecosystem interoperability: `leanprover/radar` JSONL & `LeanBench` JSON
@@ -137,11 +138,12 @@ def toRadarEntries (prefix_ : String) (j : Json) (topScopes : Nat := 20) : Array
     let hb := str j "unit" == "heartbeats"
     let u := if hb then "hb" else "s"
     let scale := if hb then 1.0 else 1e-9
-    out := out.push (mk "compile" (if hb then "heartbeats" else "wall-clock") (num j "wall_ns" * scale) u)
+    -- `total`: the files' costs added up (not a wall-clock time), in the report's `unit`
+    out := out.push (mk "compile" (if hb then "heartbeats" else "total") (num j "total" * scale) u)
     for f in (arr j "files").toList.take topScopes do
       let mod := str f "module"
       let cat := s!"compile/{if mod.isEmpty then str f "file" else mod}"
-      out := out.push (mk cat (if hb then "heartbeats" else "total") (num f "total_ns" * scale) u)
+      out := out.push (mk cat (if hb then "heartbeats" else "total") (num f "total" * scale) u)
       if let some w := num? f "wall_ns" then
         if w > 0 then out := out.push (mk cat "wall-clock" (w / 1e9) "s")
   | "build-memory" =>
@@ -308,6 +310,8 @@ def exportRadarCmd (argv : List String) : IO UInt32 := do
     let j ← match Json.parse (← IO.FS.readFile f) with
       | .ok j => pure j
       | .error e => throw <| IO.userError s!"{f}: not JSON ({e})"
+    -- an elab report of an earlier version, in the current one's fields
+    let j ← IO.ofExcept (Leanprof.Contract.upgradeReport j |>.mapError (s!"{f}: " ++ ·))
     all := all ++ toRadarEntries prefix_ j top
   let text := formatRadarJsonl all
   match outPath with

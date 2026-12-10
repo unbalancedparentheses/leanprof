@@ -289,7 +289,7 @@ def fixElabCmd (argv : List String) (runSelf : Array String → FilePath → IO 
     pure out.toString
   unless ← (report : FilePath).pathExists do
     throw <| IO.userError s!"no report at {report}: run `leanprof elab --heartbeats --why FILE.lean...` first, or give the files"
-  let r ← IO.ofExcept (Json.parse (← IO.FS.readFile report))
+  let r ← Leanprof.Contract.readReport report
   unless (r.getObjValAs? Bool "why").toOption.getD false do
     throw <| IO.userError s!"{report} was made without --why, so it has no `simp only` lists: run `leanprof elab --heartbeats --why FILE.lean...`, or give the files"
   let hb := jstr r "unit" == "heartbeats"

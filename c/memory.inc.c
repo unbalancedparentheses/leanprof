@@ -321,7 +321,7 @@ static inline void lpf_walk_child(lpf_mem_thread *m, lean_object *c) {
 static uint64_t lpf_cascade_size(lpf_mem_thread *m, lean_object *o) {
     uint8_t tag = lean_ptr_tag(o);
     int ret = LP_RET_TRACKING(); /* --retained: every object of the cascade leaves the live table */
-    if (tag >= LeanScalarArray && tag <= LeanMPZ) { /* no children: the common case */
+    if (tag == LeanScalarArray || tag == LeanString || LP_IS_MPZ(tag)) { /* no children: the common case */
         if (ret) lpf_ret_free(o);
         return 1;
     }

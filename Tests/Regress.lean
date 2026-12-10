@@ -12,8 +12,8 @@ open Lean Leanprof.Regress
 def report (causes repeated counts : Array Json) (threshold : Nat := 10000) (withCounts := true) (total : Nat := 1000) : Json :=
   Json.mkObj [("elab", true), ("unit", "heartbeats"), ("threshold", toJson threshold), ("counts", Json.bool withCounts),
     ("scopes", Json.arr #[Json.mkObj [("key", "F.lean d"), ("pos", "F.lean:1"), ("name", "theorem d"),
-      ("total_ns", toJson total), ("elab_ns", toJson total), ("kernel_ns", toJson (0 : Nat)),
-      ("compile_ns", toJson (0 : Nat)), ("lint_ns", toJson (0 : Nat)),
+      ("total", toJson total), ("elab", toJson total), ("kernel", toJson (0 : Nat)),
+      ("compile", toJson (0 : Nat)), ("lint", toJson (0 : Nat)),
       ("causes", Json.arr causes), ("repeated", Json.arr repeated), ("counts", Json.arr counts)]])]
 
 def cause (name kind : String) (amount count : Nat) : Json :=
@@ -42,6 +42,14 @@ def run (check' : String → Bool → String → StateT Nat IO Unit) : StateT Na
   let e := explainOf (report #[] #[] #[counter "lem" "simp_used" 0]) (report #[] #[] #[counter "lem" "simp_used" 41] (total := 5000))
   check "regress: a counter that went up is listed with its exact change"
     (e.counts.size == 1 && e.counts[0]!.delta? == some 41 && e.counts[0]!.isCount)
+  -- a head report whose file was profiled again without counts (issue #4): its counts are
+  -- missing, not zero, and the note says why
+  let noCounts := (report #[] #[] #[]).setObjVal! "files" (Json.arr #[Json.mkObj [("file", "F.lean"),
+    ("counts", Json.bool false), ("counts_missing", "2 errors with Lean's `diagnostics` on, 0 without")]])
+  let e := explainOf (report #[] #[] #[counter "lem" "simp_used" 41]) noCounts
+  check' "regress: counts missing for a file are not compared as zero, and the note says why"
+    (e.counts.isEmpty && e.notes.any fun n => has n "head report has none for this file" && has n "diagnostics")
+    s!"{e.counts.size} {e.notes}"
   -- nothing recorded changed: said so, with the threshold
   let e := explainOf (report #[cause "g" "unfold" 10 1] #[] #[]) (report #[cause "g" "unfold" 10 1] #[] #[] (total := 9000))
   check' "regress: no change recorded is 'cause not attributed', naming the threshold"
@@ -54,7 +62,7 @@ def run (check' : String → Bool → String → StateT Nat IO Unit) : StateT Na
     ((e.work.find? (·.name == "new")).any fun r => r.base.isNone && r.delta?.isNone)
   -- reports from before causes were recorded
   let old := Json.mkObj [("elab", true), ("unit", "heartbeats"), ("scopes", Json.arr #[Json.mkObj [("key", "F.lean d"),
-    ("total_ns", toJson (1 : Nat))]])]
+    ("total", toJson (1 : Nat))]])]
   let e := explainOf old (report #[cause "f" "whnf" 5000 30] #[] #[])
   check "regress: an old report is not attributed, and says why"
     (e.work.isEmpty && e.notes.any fun n => has n "base report does not record")
@@ -114,7 +122,7 @@ def run (check' : String → Bool → String → StateT Nat IO Unit) : StateT Na
     ((jstr w "headline").startsWith "whnf reduces f" && (jarr w "notes").isEmpty) w.compress
   let withFile (j : Json) (errors : Nat) : Json :=
     j.setObjVal! "files" (Json.arr #[Json.mkObj [("file", "F.lean"), ("errors", toJson errors)]])
-  let other := Json.mkObj [("key", "F.lean e"), ("pos", "F.lean:9"), ("name", "theorem e"), ("total_ns", toJson (50000 : Nat))]
+  let other := Json.mkObj [("key", "F.lean e"), ("pos", "F.lean:9"), ("name", "theorem e"), ("total", toJson (50000 : Nat))]
   let twoDecls := (report #[] #[] #[]).setObjVal! "scopes" (Json.arr ((jarr (report #[] #[] #[]) "scopes").push other))
   check "delta: a declaration after an error is not reported gone"
     (jarr (Leanprof.Delta.compute (withFile twoDecls 0) (withFile (report #[] #[] #[]) 1)) "decls").isEmpty
@@ -138,5 +146,22 @@ def run (check' : String → Bool → String → StateT Nat IO Unit) : StateT Na
     ((jarr (Leanprof.Delta.compute (timed 25000000) (timed 30000000)) "decls").size == 1)
   check "delta: the time thresholds can be raised"
     (jarr (Leanprof.Delta.compute (timed 25000000) (timed 30000000) { pct := 50 }) "decls").isEmpty
+  -- how each was measured (issue #5): a time profile made with Lean's parallel elaboration (every
+  -- one before `sequential` was recorded) is several times one made a declaration at a time
+  let seq (j : Json) : Json := j.setObjVal! "sequential" true
+  let d := Leanprof.Delta.compute (timed 4190000000) (seq (timed 1320000000))
+  check' "delta: a parallel time profile is not compared with a sequential one, and says why"
+    ((d.getObjValAs? Bool "comparable").toOption == some false && (jarr d "decls").isEmpty &&
+      has (jstr d "reason") "time, declarations in parallel vs time, one declaration at a time" &&
+      (Leanprof.Delta.summary d).any (has · "measured differently")) d.compress
+  check' "delta: each side's measurement is recorded"
+    (((d.getObjVal? "measured").toOption.map fun m => (jstr m "base", jstr m "new")) ==
+      some ("time, declarations in parallel", "time, one declaration at a time")) d.compress
+  check "delta: two time profiles made a declaration at a time are compared"
+    ((jarr (Leanprof.Delta.compute (seq (timed 25000000)) (seq (timed 30000000))) "decls").size == 1)
+  check "delta: heartbeats are compared whatever the order of elaboration"
+    (((Leanprof.Delta.compute (report #[] #[] #[]) (seq (report #[] #[] #[]))).getObjValAs? Bool "comparable").toOption == some true)
+  check "delta: heartbeats are not compared with time"
+    (((Leanprof.Delta.compute (report #[] #[] #[]) (seq (timed 1))).getObjValAs? Bool "comparable").toOption == some false)
 
 end Tests.Regress

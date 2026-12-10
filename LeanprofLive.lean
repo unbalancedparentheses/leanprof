@@ -84,12 +84,15 @@ def tmpDir : IO String := do
   let d := if d.isEmpty then "/tmp" else d
   return String.ofList ((d.toList.reverse.dropWhile (· == '/')).reverse)
 
+/-- Read a JSON file, `none` if it is missing or not JSON. A report is brought to the layout
+readers expect (`Contract.upgradeReport`); one this leanprof cannot read is an error that says
+why, not `none`. -/
 def readJson? (path : FilePath) : IO (Option Json) := do
-  try
-    match Json.parse (← IO.FS.readFile path) with
-    | .ok j => return some j
-    | .error _ => return none
-  catch _ => return none
+  let j? ← try
+      pure (Json.parse (← IO.FS.readFile path)).toOption
+    catch _ => pure none
+  let some j := j? | return none
+  return some (← IO.ofExcept (Leanprof.Contract.upgradeReport j |>.mapError (s!"{path}: " ++ ·)))
 
 def pidAlive (pid : String) : IO Bool := do
   try
@@ -514,6 +517,10 @@ def hotLines (j : Json) (kind : String) (limit : Nat) : Array String := Id.run d
   let take (xs : Array Json) := xs[0:min limit xs.size].toArray
   match kind with
   | "scopes" =>
+    if bool j "elab" then
+      let hb := str j "unit" == "heartbeats"
+      let xs := take ((arr j "scopes").qsort fun a b => num a "total" > num b "total")
+      return xs.map fun s => s!"{if hb then s!"{fmtCount (num s "total")} heartbeats" else fmtTime (num s "total")}: {str s "name"}{w s}"
     let xs := take ((arr j "scopes").qsort fun a b => num a "total_ns" > num b "total_ns")
     xs.map fun s => s!"{rowTime s "total_ns"} total, {rowTime s "self_ns"} self, {fmtCount (num s "calls")} calls, p99 {rowTime s "p99_ns"}: {str s "name"}{w s}"
   | "copies" =>
@@ -548,7 +555,9 @@ def hotLines (j : Json) (kind : String) (limit : Nat) : Array String := Id.run d
 def hotRows (j : Json) (kind : String) : Array Json :=
   let live := num j "leanprof_live" > 0
   match kind with
-  | "scopes" => (arr j "scopes").qsort fun a b => num a "total_ns" > num b "total_ns"
+  | "scopes" =>
+    let k := if bool j "elab" then "total" else "total_ns"
+    (arr j "scopes").qsort fun a b => num a k > num b k
   | "copies" =>
     let n (c : Json) := if live then num c "copies" else num c "shared" + num c "multi_threaded"
     ((arr j "copies").filter fun c => n c > 0 && !bool c "tiny").qsort fun a b =>
@@ -564,10 +573,10 @@ def summarize (j : Json) (limit : Nat := 5) : String := Id.run do
   let mut out : Array String := #[]
   if bool j "elab" then
     out := out.push "compile-time report (leanprof elab): costliest lines"
-    let xs := (arr j "scopes").qsort fun a b => num a "total_ns" > num b "total_ns"
+    let xs := (arr j "scopes").qsort fun a b => num a "total" > num b "total"
     let unit := str j "unit"
     for s in xs[0:min (limit * 2) xs.size] do
-      let v := num s "total_ns"
+      let v := num s "total"
       out := out.push s!"  {if unit == "heartbeats" then s!"{fmtCount v} heartbeats" else fmtTime v}: {str s "name"}  ({str s "pos"})"
     return "\n".intercalate out.toList
   let live := num j "leanprof_live" > 0
@@ -750,7 +759,7 @@ def findingsOf (j : Json) : Array Finding := Id.run do
     let hb := str j "unit" == "heartbeats"
     for s in arr j "scopes" do
       let key := if (str s "key").isEmpty then s!"{str s "name"} {str s "pos"}" else str s "key"
-      let v := num s "total_ns"
+      let v := num s "total"
       out := out.push {
         id := findingId "decl" key, kind := "declaration", name := str s "name", pos := str s "pos",
         metric := (if hb then "heartbeats" else "compile_ns"), value := v, unit := (if hb then "heartbeats" else "ns"),
@@ -865,6 +874,9 @@ def staticFindings (sj : Json) (filter : String) (limit : Nat) : Array String :=
     let st := str rt "status"
     let seen := match st with
       | "confirmed" => s!" [confirmed by the report: {fmtCount (num rt "copies")} copies, {fmtBytes (num rt "bytes")} in this function]"
+      | "inherited" =>
+        let i := (rt.getObjVal? "inherited").toOption.getD Json.null
+        s!" [inherited: {fmtCount (num i "copies")} copies, {fmtBytes (num i "bytes")} counted in {str i "function"}, the function with the update; none in this function]"
       | "constants" => " [ran: copies of a constant only]"
       | "ran-no-copies" => " [ran, no copies counted]"
       | "never-ran" => " [never ran in the report's run]"
@@ -1341,7 +1353,7 @@ def causeOf (f : Finding) (j : Json) (path : String) (cwd : Option String)
     let top (k : String) := (arr f.row k).extract 0 5
     return #[Json.mkObj [("why", Json.str "what its compile time went to: phases, repeated work, definitions unfolded"),
       ("confidence", Json.str "measured"),
-      ("phases", Json.mkObj (["elab_ns", "kernel_ns", "compile_ns", "lint_ns"].filterMap fun k =>
+      ("phases", Json.mkObj (["elab", "kernel", "compile", "lint"].filterMap fun k =>
         (f.row.getObjVal? k).toOption.map (k, ·))),
       ("repeated", Json.arr (top "repeated")), ("unfolded", Json.arr (top "unfolded")), ("causes", Json.arr (top "causes")),
       ("steps", Json.arr (top "top"))]]

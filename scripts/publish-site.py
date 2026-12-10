@@ -50,6 +50,13 @@ def file_of_pos(s):
     return s[: idx + 5] if idx >= 0 else s
 
 
+# The elab report layout this script reads from `leanprof elab` and writes for `leanprof html`
+# (`Leanprof.Contract.elabReportVersion`, schemas/elab.schema.json): costs named `total`, `elab`,
+# `kernel`, `compile`, `lint`, in the report's `unit`.
+ELAB_VERSION = 4
+ELAB_SCHEMA = {"name": "leanprof.elab", "version": 2}
+
+
 def chunk_rel_path(file_path):
     parts = [p for p in file_path.replace("\\", "/").split("/") if p and p not in (".", "..")]
     joined = "/".join(parts)
@@ -139,7 +146,11 @@ def process_batch(idx, total_batches, batch_files, args, project_dir, out_dir, w
     ckpt = os.path.join(work_dir, f"batch-{idx:05d}.done.json")
     if not args.fresh and os.path.isfile(ckpt):
         with open(ckpt, "r", encoding="utf-8") as f:
-            return json.load(f), 0.0, True
+            done = json.load(f)
+        # a checkpoint of another report layout (an earlier leanprof) is profiled again,
+        # its module chunks with it
+        if done.get("version") == ELAB_VERSION:
+            return done, 0.0, True
 
     raw_out = os.path.join(work_dir, f"batch-{idx:05d}.raw.json")
     cmd = [args.leanprof, "elab", "--jobs", str(args.jobs), "--out", raw_out]
@@ -162,6 +173,9 @@ def process_batch(idx, total_batches, batch_files, args, project_dir, out_dir, w
         os.remove(raw_out)
     except OSError:
         pass
+    if data.get("version") != ELAB_VERSION:
+        raise RuntimeError(f"{args.leanprof} wrote elab report version {data.get('version')}, "
+                           f"this script reads version {ELAB_VERSION}: use the leanprof of this checkout")
 
     by_scopes = {}
     for s in data.get("scopes") or []:
@@ -219,10 +233,11 @@ def process_batch(idx, total_batches, batch_files, args, project_dir, out_dir, w
         compact_files.append(inline_info)
 
     # Keep only the top scopes of this batch for the global index (full scopes are in modules/*.json)
-    all_scopes = sorted(data.get("scopes") or [], key=lambda s: s.get("total_ns", 0), reverse=True)
+    all_scopes = sorted(data.get("scopes") or [], key=lambda s: s.get("total", 0), reverse=True)
     top_scopes = all_scopes[: min(len(all_scopes), max(200, args.keep // 2))]
 
     summary = {
+        "version": ELAB_VERSION,
         "unit": data.get("unit", "heartbeats"),
         "exact_ranges": bool(data.get("exact_ranges", False)),
         "provenance": data.get("provenance"),
@@ -278,18 +293,21 @@ def merge_summaries(summaries, keep):
             else:
                 const_map[k] = dict(c)
 
-    files.sort(key=lambda x: x.get("total_ns", 0), reverse=True)
-    scopes.sort(key=lambda x: x.get("total_ns", 0), reverse=True)
+    files.sort(key=lambda x: x.get("total", 0), reverse=True)
+    scopes.sort(key=lambda x: x.get("total", 0), reverse=True)
     scopes = scopes[:keep]
     repeated = sorted(rep_map.values(), key=lambda x: x.get("total", 0), reverse=True)[:keep]
     constants = sorted(const_map.values(), key=lambda x: x.get("amount", 0), reverse=True)[:keep]
 
-    wall_ns = sum(x.get("wall_ns", 0) for x in files)
+    # the files' costs added up, in `unit` (each file's `wall_ns` is its Lean process's wall time)
+    total = sum(x.get("total", 0) for x in files)
     merged = {
+        "schema": ELAB_SCHEMA,
+        "version": ELAB_VERSION,
         "elab": True,
         "unit": unit,
         "exact_ranges": exact_ranges,
-        "wall_ns": wall_ns,
+        "total": total,
         "files": files,
         "scopes": scopes,
         "ranges": [],

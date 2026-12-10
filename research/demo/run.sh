@@ -17,6 +17,8 @@ root=$(cd "$here/../.." && pwd)
 lp="$root/.lake/build/bin/leanprof"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/leanprof-research.XXXXXX")
+# removed when every check passed; kept (its path is printed) when one failed
+trap 'rc=$?; [ "$rc" = 0 ] && rm -rf "$work"' EXIT
 cp -R "$here/project/." "$work/"
 cd "$work"
 echo "demo project in $work"

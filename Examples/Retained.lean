@@ -70,8 +70,9 @@ def scenario (n : Nat) : IO Unit := do
 
 /-- With a task running: no heap walk may run (the report says they were skipped). -/
 def taskScenario (n : Nat) : IO Unit := do
-  let t := Task.spawn fun _ => (tempPairs (1000 * n)).length
-  let xs := hookCells (300 * n)
+  -- through IO.lazyPure: pure lets may otherwise be compiled after the snapshot
+  let t ← IO.lazyPure fun _ => Task.spawn fun _ => (tempPairs (1000 * n)).length
+  let xs ← IO.lazyPure fun _ => hookCells (300 * n)
   Leanprof.retainedSnapshot
   IO.println s!"{t.get} {xs.length}"
 

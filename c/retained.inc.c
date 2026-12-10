@@ -44,6 +44,7 @@
  * interval doubling when they fill), for sites whose live bytes keep rising.
  */
 
+#include <stddef.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <sched.h>
@@ -327,6 +328,16 @@ static __attribute__((noinline)) void lpf_ret_sample(uint64_t now) {
 
 /* ---- object shapes ---- */
 
+/* Big numbers: an object kind of their own (`LeanMPZ`, tag 250) up to Lean
+ * 4.37; the 4.38 nightlies dropped the kind and left the tag unused. The tag is used
+ * only where lean.h defines it, so a later Lean that gives it another kind
+ * is not misread. */
+#ifdef LeanMPZ
+#define LP_IS_MPZ(tag) ((tag) == LeanMPZ)
+#else
+#define LP_IS_MPZ(tag) 0
+#endif
+
 enum { RK_CTOR, RK_CLOSURE, RK_ARRAY, RK_SARRAY, RK_STRING, RK_MPZ, RK_THUNK, RK_TASK, RK_REF, RK_EXTERNAL,
        RK_PROMISE, RK_OTHER, RK_KINDS };
 static const char *const lpf_rk_name[RK_KINDS] = {"constructor", "closure", "Array", "scalar array", "String",
@@ -340,7 +351,9 @@ static inline uint8_t lpf_ret_kind(unsigned tag) {
     case LeanArray: return RK_ARRAY;
     case LeanScalarArray: return RK_SARRAY;
     case LeanString: return RK_STRING;
+#ifdef LeanMPZ
     case LeanMPZ: return RK_MPZ;
+#endif
     case LeanThunk: return RK_THUNK;
     case LeanTask: return RK_TASK;
     case LeanRef: return RK_REF;
@@ -405,7 +418,10 @@ static int lpf_ret_plausible(lean_object *o, uint32_t size_flags) {
     case LeanRef: need = sizeof(lean_ref_object); break;
     case LeanTask: need = sizeof(lean_task_object); break;
     case LeanExternal: need = sizeof(lean_external_object); break;
-    case LeanMPZ: case LeanPromise: need = 16; break;
+#ifdef LeanMPZ
+    case LeanMPZ: need = 16; break;
+#endif
+    case LeanPromise: need = 16; break;
     default:
         if (tag > LeanMaxCtorTag) return 0;
         need = sizeof(lean_object) + sizeof(void *) * other;
@@ -550,11 +566,20 @@ static void lpf_ret_fresh_list(void *pc, lean_object *l) {
 
 enum { LR_NONE, LR_GLOBAL, LR_STACK, LR_CONST, LR_CYCLE };
 
+/* Steps and paths are hashed and compared as bytes (lpf_ret_path_hash,
+ * lpf_ret_intern, lpf_ret_extend), so neither has padding: what would be
+ * padding is a named field, zeroed when the value is built and kept, like any
+ * field, when the value is copied, passed or returned. (Padding is not kept:
+ * gcc returned a step from lpf_ret_step_of in registers and left garbage in
+ * its padding, so two steps of the same holder compared unequal.) */
 typedef struct {
     void *id;                   /* the site (tracked), the closure's code (closures), or NULL */
     uint8_t kind;
     uint8_t tracked;
+    uint8_t zero[sizeof(void *) - 2];
 } lpf_ret_step;
+_Static_assert(sizeof(lpf_ret_step) == offsetof(lpf_ret_step, zero) + sizeof(((lpf_ret_step *)0)->zero),
+               "lpf_ret_step has no padding");
 
 #define LP_RET_STEPS 4
 /* A chain of holders, outermost first: the root, then up to LP_RET_STEPS
@@ -562,8 +587,12 @@ typedef struct {
 typedef struct {
     void *where;                /* LR_GLOBAL: the global's address; LR_STACK: the function's pc */
     uint8_t root, n, elided;
+    uint8_t zero[sizeof(void *) - 3];
     lpf_ret_step step[LP_RET_STEPS];
 } lpf_ret_path;
+_Static_assert(offsetof(lpf_ret_path, step) == offsetof(lpf_ret_path, zero) + sizeof(((lpf_ret_path *)0)->zero) &&
+               sizeof(lpf_ret_path) == offsetof(lpf_ret_path, step) + LP_RET_STEPS * sizeof(lpf_ret_step),
+               "lpf_ret_path has no padding");
 
 typedef struct {
     uint32_t site, path;

@@ -986,6 +986,15 @@ def interopAndNewFeatureTests : StateT Nat IO Unit := do
       radMetrics.contains "pkg/measure/myapp//copies" &&
       radMetrics.contains "pkg/measure/myapp//allocations" &&
       radMetrics.contains "pkg/measure/myapp//instructions") s!"{radMetrics}"
+  -- an elab report: its costs as version 4 names them; version 3 read through the renaming
+  -- (as `export-radar` reads every report), so the same entries
+  let elabRad (j : Lean.Json) := (Interop.toRadarEntries "pkg" j).map fun e => (e.metric, e.value)
+  let v3Rad := match Leanprof.Contract.upgradeReport Tests.Elab.v3 with
+    | .ok j => elabRad j
+    | .error _ => #[]
+  check "interop: export-radar reads an elab report's `total`, a version-3 report's renamed `wall_ns` and `total_ns` the same"
+    (v3Rad.contains ("pkg/compile//heartbeats", 5000) && v3Rad.contains ("pkg/compile/F.lean//heartbeats", 5000) &&
+      v3Rad.contains ("pkg/compile/F.lean//wall-clock", 2)) s!"{v3Rad}"
   -- LeanBench JSON detection and comparison
   let lbBase := Lean.Json.mkObj [("results", Lean.Json.arr #[
     Lean.Json.mkObj [("name", "sort"), ("suite", "array"), ("mean_ns", Lean.toJson (100000 : Nat)), ("median_ns", Lean.toJson (100000 : Nat))],

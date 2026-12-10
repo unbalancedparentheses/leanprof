@@ -184,6 +184,23 @@ def instrument (ranges : Ranges) (env : Environment) : Environment :=
   macroAttribute.ext.modifyState env fun s =>
     { s with table := s.table.fold (init := {}) fun t k es => t.insert k (es.map fun e => { e with value := wrapMacro e.value }) }
 
+/-- Set (not a registered option) in the commands `#guard_msgs` checks, which run without
+`diagnostics` on purpose (`quietGuardMsgs`). -/
+def guardedOpt : Name := `leanprof.guarded
+
+/-- `#guard_msgs` with the command it checks run without `diagnostics` (`--counts`): Lean's
+counters are messages of that command, which `#guard_msgs` compares with the expected ones,
+so every `#guard_msgs` would fail and the file would be profiled again without counts. The
+commands it checks are tests; their counts are not reported. -/
+def quietGuardMsgs (env : Environment) : Environment :=
+  let quiet (sc : Command.Scope) : Command.Scope :=
+    { sc with opts := (sc.opts.setBool `diagnostics false).setBool guardedOpt true }
+  Command.commandElabAttribute.ext.modifyState env fun s =>
+    { s with table := s.table.fold (init := {}) fun t k es =>
+        t.insert k (if k != `Lean.guardMsgsCmd then es else es.map fun e =>
+          { e with value := fun stx =>
+              Command.withScope quiet (e.value stx) }) }
+
 /-! ## Printing traces as `lean --json` does -/
 
 /-- Classes whose descriptions `leanprof elab` reads (see `keepsText` there). -/
@@ -332,6 +349,10 @@ structure Args where
   defs : Bool := false
   counts : Bool := false
   why : Bool := false
+  /-- `--sequential`: elaborate one declaration at a time (`Elab.async` off), so that each
+  one's wall time is its own work, not the time it waited for a worker thread or shared
+  one with others (`leanprof elab` without `--heartbeats`) -/
+  sequential : Bool := false
   setup : Option String := none
   file : String := ""
 
@@ -342,6 +363,7 @@ partial def parseArgs (a : Args) : List String → Except String Args
   | "--defs" :: r => parseArgs { a with defs := true } r
   | "--counts" :: r => parseArgs { a with counts := true } r
   | "--why" :: r => parseArgs { a with why := true } r
+  | "--sequential" :: r => parseArgs { a with sequential := true } r
   | "--threshold" :: v :: r => parseArgs { a with threshold := v.toNat! } r
   | "--setup" :: f :: r => parseArgs { a with setup := some f } r
   | f :: r => if f.startsWith "--" then .error s!"unknown option {f}" else parseArgs { a with file := f } r
@@ -476,6 +498,97 @@ partial def emitWrappers (inputCtx : Parser.InputContext) (env : Environment) (o
           ("data", Json.str ("leanprof-wrapper " ++ (Json.mkObj [("name", Json.str n.toString),
             ("written", Json.str w.toString), ("reaches", Json.arr (r.map (Json.str ·.toString)))]).compress))]).compress
 
+/-! ## Options the file cannot change
+
+A file's `set_option` wins over the options a process starts with: `set_option diagnostics
+false` would leave a `--counts` profile without counters (issue #4), `set_option Elab.async
+true` would elaborate a time profile's declarations in parallel again, each time then
+including the wait for a worker thread (issue #5). The driver keeps the options a profile
+needs whatever the file sets: after a `set_option` command (also the one `set_option ... in`
+expands to) they are set again, and a term's or tactic's `set_option ... in` of one of them
+is checked and then ignored. Each command's options are checked afterwards all the same, in
+case other code changed them (`overriddenOptions`). -/
+
+/-- `--counts` with the counters on (not `--compact`, which drops them, nor `--no-defs`). -/
+def Args.counting (a : Args) : Bool := !a.compact && a.defs && a.counts
+
+/-- `opts` with the options the profile needs: with `--counts`, Lean's counters for every
+command and no warning turned into an error (the counters are extra messages: a warning
+they bring out must not make the file be profiled again without them), except in the
+commands `#guard_msgs` checks, which run without the counters (`quietGuardMsgs`: a
+`set_option ... in` there must not turn them back on, or the guard would see them); with
+`--sequential`, one declaration at a time. -/
+def Args.force (a : Args) (opts : Options) : Options := Id.run do
+  let mut opts := opts
+  if a.counting && !opts.getBool guardedOpt then
+    opts := opts.setBool `diagnostics true |>.set `diagnostics.threshold (0 : Nat) |>.setBool `warningAsError false
+  if a.sequential then opts := Elab.async.set opts false
+  return opts
+
+/-- The options `Args.force` sets. -/
+def Args.forced (a : Args) : Array Name :=
+  (if a.counting then #[`diagnostics, `diagnostics.threshold, `warningAsError] else #[]) ++
+  (if a.sequential then #[`Elab.async] else #[])
+
+/-- The options of `forced` whose value in `opts` is not the one the profile needs. -/
+def Args.overridden (a : Args) (opts : Options) : Array Name :=
+  a.forced.filter fun k => match k with
+    | `diagnostics => !opts.getBool `diagnostics
+    | `diagnostics.threshold => opts.get `diagnostics.threshold (100 : Nat) != 0
+    | `warningAsError => opts.getBool `warningAsError
+    | _ => Elab.async.get opts
+
+/-- Where the file changed an option `a` forces, other than with `set_option`: (option,
+line, column) of the first command after which it had another value (`keepForced`). -/
+abbrev Overridden := IO.Ref (Array (Name × Nat × Nat))
+
+/-- The environment with the `set_option` command, term and tactic unable to change the
+options `a` forces (see above), and every command checked afterwards: an option it left
+with another value is recorded in `over`, once. -/
+def keepForced (a : Args) (fm : FileMap) (over : Overridden) (env : Environment) : Environment :=
+  if a.forced.isEmpty then env else
+  let forcedIn (stx : Syntax) : Bool := a.forced.contains stx[1].getId.eraseMacroScopes
+  let check (stx : Syntax) : Command.CommandElabM Unit := do
+    let opts ← getOptions
+    -- the commands `#guard_msgs` checks run without the counters on purpose
+    let guarded := opts.getBool guardedOpt
+    for k in a.overridden opts do
+      if guarded && k != `Elab.async then continue
+      if (← over.get).any (·.1 == k) then continue
+      let p := fm.toPosition ((stx.getPos?).getD 0)
+      over.modify (·.push (k, p.line, p.column))
+  let env := Command.commandElabAttribute.ext.modifyState env fun s =>
+    { s with table := s.table.fold (init := {}) fun t k es =>
+        t.insert k (es.map fun e =>
+          { e with value := fun stx => do
+              e.value stx
+              if k == ``Lean.Parser.Command.«set_option» then
+                Command.modifyScope fun sc => { sc with opts := a.force sc.opts }
+              check stx }) }
+  let env := Term.termElabAttribute.ext.modifyState env fun s =>
+    { s with table := s.table.fold (init := {}) fun t k es =>
+        t.insert k (if k != ``Lean.Parser.Term.«set_option» then es else es.map fun e =>
+          { e with value := fun stx expectedType? => do
+              unless forcedIn stx do return ← e.value stx expectedType?
+              -- the file's value is still checked
+              discard <| Elab.elabSetOption stx[1] stx[3]
+              Lean.Elab.withSaveInfoContext <| Lean.Elab.Term.elabTerm stx[5] expectedType? }) }
+  Tactic.tacticElabAttribute.ext.modifyState env fun s =>
+    { s with table := s.table.fold (init := {}) fun t k es =>
+        t.insert k (if k != ``Lean.Parser.Tactic.«set_option» then es else es.map fun e =>
+          { e with value := fun stx => do
+              unless forcedIn stx do return ← e.value stx
+              discard <| Elab.elabSetOption stx[1] stx[3]
+              Term.withNarrowedArgTacticReuse (argIdx := 5) Tactic.evalTactic stx }) }
+
+/-- After the file: each option of `over` as `leanprof-overridden NAME` at the command,
+which `leanprof elab` reads: that file's counts, or times, are not what the profile says. -/
+def reportOverridden (over : Overridden) : IO Unit := do
+  for (k, line, column) in ← over.get do
+    IO.println (Json.mkObj [("severity", "information"),
+      ("pos", Json.mkObj [("line", line), ("column", column)]),
+      ("data", Json.str s!"leanprof-overridden {k}")]).compress
+
 def run (a : Args) : IO UInt32 := do
   initSearchPath (← findSysroot)
   unsafe enableInitializersExecution
@@ -496,13 +609,15 @@ def run (a : Args) : IO UInt32 := do
     for c in [`Meta.isDefEq.delta.unfoldLeft, `Meta.isDefEq.delta.unfoldRight,
               `Meta.isDefEq.delta.unfoldLeftRight, `Meta.Tactic.simp.rewrite] do
       opts := opts.setBool (`trace ++ c) true
-    if a.counts then opts := opts.setBool `diagnostics true |>.set `diagnostics.threshold (0 : Nat)
   -- `--why`: every recursive definition whose termination measure Lean had to search for
   -- says which it found; every `simp` says which lemmas it used (`tactic.simp.trace`, set
   -- per call by `wrapTactic`)
   if a.why then opts := opts.setBool `showInferredTerminationBy true
   if let some s := setup? then opts := opts.mergeBy (fun _ _ v => v) s.options.toOptions
-  opts := Elab.async.setIfNotSet opts true
+  -- what the profile needs (`Args.force`), set after the package's options so that they win,
+  -- and kept whatever the file sets (`keepForced`)
+  opts := a.force opts
+  unless a.sequential do opts := Elab.async.setIfNotSet opts true
   opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts true
   if let some s := setup? then s.dynlibs.forM Lean.loadDynlib
   let (header, parserState, msgs) ← Parser.parseHeader inputCtx
@@ -516,7 +631,9 @@ def run (a : Args) : IO UInt32 := do
   if a.compact then opts' := opts'.setBool compactOpt true
   if a.why then opts' := opts'.setBool whyOpt true
   let ranges : Ranges ← IO.mkRef #[]
-  let cmdState := Command.mkState (instrument ranges env) {} opts'
+  let over : Overridden ← IO.mkRef #[]
+  let env := instrument ranges env
+  let cmdState := Command.mkState (keepForced a inputCtx.fileMap over (if a.counting then quietGuardMsgs env else env)) {} opts'
   let cmdState := { cmdState with infoState.enabled := true }
   let first ← Language.Lean.processCommands inputCtx parserState cmdState
   let c : Ctx := { fm := inputCtx.fileMap, src := input, hb := a.heartbeats, fullNames := a.defs, compact := a.compact,
@@ -535,6 +652,7 @@ def run (a : Args) : IO UInt32 := do
   -- the kernel's work on the last declarations
   let finalEnv := (lastCmd first.get).elabSnap.resultSnap.get.cmdState.env
   let _ ← IO.wait finalEnv.checked
+  reportOverridden over
   if a.why then emitWrappers inputCtx finalEnv opts' mainModule.getRoot parserState
   -- `--why`: the whole range of each `simp` (its suggestion's message covers its first word)
   for (s, e, kind) in ← ranges.get do
@@ -623,6 +741,158 @@ def memoryRun (a : Args) : IO UInt32 := do
     if m.severity == .error then IO.eprintln (← m.toString)
   return if log.hasErrors then 1 else 0
 
+/-! ## A file's `set_option`s, read by Lean's parser (`--set-options`)
+
+`leanprof elab --no-driver` elaborates with `lean`, which lets a file's `set_option` win
+over the options the profile needs. It asks the driver which `set_option`s the file has.
+The file is read by Lean's own parser, with its imports and its setup, so that what is
+parsed is what `lean` parses: a value on the next line, the imports' notation, notation the
+file declares or opens. Nothing of the file is elaborated or evaluated but what decides
+how the rest parses, by Lean's own elaborators (`parsingCommand`): every other command,
+an imported custom command among them, is only parsed, so that nothing the file does
+happens twice (here, and in the `lean` that profiles it). For the same reason the imports'
+initializers do not run (`loadImportsOnly`), nor are plugins or shared libraries loaded.
+Linters do not run. Each
+`set_option` (command, `set_option ... in`, term, tactic) is printed as
+`{"name", "value", "line"}`, then `{"unparsed": N}`: commands that did not parse here
+(syntax a command that is not run here would have declared). Each of those is printed
+first as `{"unparsed_line": L, "options": [...]}`: the registered options its lines name
+(`optionsNamed`), so that one which names none of the options the profile needs can be
+told from a `set_option` of them. -/
+
+/-- The commands that decide how what follows parses (`parsingCommand`), which
+`--set-options` runs with Lean's own elaborators: the scope commands (`namespace`,
+`section`, `end`, `open`: the notation they bring into scope), and the syntax
+declarations (`syntaxKinds`). `infix` and the like, and `... in`, are macros, expanded as
+`lean` expands them (a macro is a pure function: it has no effect). -/
+def scopeKinds : Array SyntaxNodeKind :=
+  #[``Lean.Parser.Command.namespace, ``Lean.Parser.Command.section, ``Lean.Parser.Command.end,
+    ``Lean.Parser.Command.open]
+
+/-- The syntax declarations: each declares a parser, as a definition of its own
+(`declaration`, which runs within one of them only), and `macro`, `elab`, `notation` its
+rules, which are not run (`macro_rules`, `elab_rules`, an unexpander). -/
+def syntaxKinds : Array SyntaxNodeKind :=
+  #[``Lean.Parser.Command.syntax, ``Lean.Parser.Command.syntaxAbbrev, ``Lean.Parser.Command.syntaxCat,
+    ``Lean.Parser.Command.macro, ``Lean.Parser.Command.elab, ``Lean.Parser.Command.notation]
+
+def parsingCommand (k : SyntaxNodeKind) (within : List SyntaxNodeKind) : Bool :=
+  scopeKinds.contains k || syntaxKinds.contains k ||
+    (k == ``Lean.Parser.Command.declaration && within.head?.any syntaxKinds.contains)
+
+/-- The command elaborators of `env` as `--set-options` runs them: Lean's own for
+`parsingCommand` (`builtins`, the original ones), nothing for every other command and
+for every elaborator not Lean's own. `within`: the commands being run, innermost first.
+Applied again after each scope command, which brings into scope the elaborators
+declared `scoped` in the namespaces it opens. -/
+partial def parseOnly (builtins : KeyedDeclsAttribute.Table Command.CommandElab)
+    (within : IO.Ref (List SyntaxNodeKind)) (env : Environment) : Environment :=
+  Command.commandElabAttribute.ext.modifyState env fun s =>
+    { s with table := s.table.fold (init := {}) fun t k es =>
+        t.insert k (es.map fun e => { e with value := fun stx => do
+          let original := if e.isBuiltin then (builtins.findD k []).find? (·.declName == e.declName) else none
+          let some original := original | return
+          unless parsingCommand k (← within.get) do return
+          within.modify (k :: ·)
+          try original.value stx finally within.modify List.tail
+          if scopeKinds.contains k then
+            modifyEnv (parseOnly builtins within) }) }
+
+/-- The `set_option`s in `stx` (command, term, tactic), as (option, value, position). -/
+partial def setOptionsIn (stx : Syntax) : Array (String × String × String.Pos.Raw) :=
+  let here := if stx.isOfKind ``Lean.Parser.Command.«set_option» || stx.isOfKind ``Lean.Parser.Term.«set_option» ||
+      stx.isOfKind ``Lean.Parser.Tactic.«set_option» then
+    #[(stx[1].getId.eraseMacroScopes.toString, ((stx[3].reprint.getD "").trimAscii.toString), (stx.getPos?).getD 0)]
+  else #[]
+  stx.getArgs.foldl (fun out a => out ++ setOptionsIn a) here
+
+/-- The registered options (`decls`) that `text` names: its words, as Lean writes
+names (letters, digits, `_`, `'`, `.`), that are an option's name. -/
+def optionsNamed (decls : OptionDecls) (text : String) : Array String := Id.run do
+  let mut out : Array String := #[]
+  let mut word := ""
+  for c in text.toList ++ [' '] do
+    if c.isAlphanum || c == '_' || c == '\'' || c == '.' then
+      word := word.push c
+    else
+      if !word.isEmpty && decls.contains word.toName && !out.contains word then out := out.push word
+      word := ""
+  return out
+
+/-- The imports' environment as `lean` loads it (`processHeaderCore`), but for one
+thing: no imported module's initializer runs (its `initialize` blocks; no plugin is
+loaded). `lean`, which profiles the file afterwards, runs them; run here as well, an
+effect they have outside Lean (a file written, a process started) would happen twice.
+Each environment extension Lean registers gets the imported entries, as `importModules
+(loadExts := true)` gives them, but without its step that runs the `[init]` declarations:
+the notation, syntax and scoped entries the file is parsed with are such entries. What
+only an imported initializer declares (an extension, a parser alias, an option) is not
+there; a command that needs it does not parse, and is reported as such (`unparsed`). -/
+def loadImportsOnly (imports : Array Import) (isModule : Bool) (opts : Options) (msgs : MessageLog)
+    (inputCtx : Parser.InputContext) (startPos : String.Pos.Raw) (trustLevel : UInt32)
+    (setup? : Option ModuleSetup) (mainModule : Name) : IO (Environment × MessageLog) := do
+  try
+    let env ← importModules (loadExts := false) (level := if isModule then .exported else .private)
+      imports opts trustLevel (arts := setup?.map (·.importArts) |>.getD {})
+    let mut env := env
+    for ext in ← persistentEnvExtensionsRef.get do
+      let s := ext.toEnvExtension.getState (asyncMode := .sync) env
+      let state ← ext.addImportedFn s.importedEntries { env, opts }
+      env := ext.toEnvExtension.setState (asyncMode := .sync) env { s with state := state }
+    return (env.setMainModule mainModule |>.setModulePackage (setup?.bind (·.package?)), msgs)
+  catch e =>
+    let pos := inputCtx.fileMap.toPosition startPos
+    let msg : Message := { fileName := inputCtx.fileName, data := toString e, pos }
+    return (← mkEmptyEnvironment, msgs.add msg)
+
+def setOptionsRun (a : Args) : IO UInt32 := do
+  initSearchPath (← findSysroot)
+  let input ← IO.FS.readFile a.file
+  let inputCtx := Parser.mkInputContext input a.file
+  let setup? ← a.setup.mapM ModuleSetup.load
+  let mainModule ← match setup? with
+    | some s => pure s.name
+    | none => try moduleNameOfFileName a.file none catch _ => pure `_stdin
+  let mut opts : Options := {}
+  if let some s := setup? then opts := opts.mergeBy (fun _ _ v => v) s.options.toOptions
+  opts := Elab.async.set opts false
+  -- the setup's shared libraries are not loaded: their code would run without its
+  -- module's initializer (`loadImportsOnly`); the imports' code is interpreted instead
+  let (header, parserState, msgs) ← Parser.parseHeader inputCtx
+  let header : HeaderSyntax := header
+  let (env, msgs) ← loadImportsOnly (setup?.bind (·.imports?) |>.getD header.imports)
+    (setup?.any (·.isModule) || header.isModule) opts msgs inputCtx header.startPos (believerTrustLevel () + 1)
+    setup? mainModule
+  if msgs.hasErrors then
+    for m in msgs.toList do IO.eprintln (← m.toString)
+    return 3
+  let env := parseOnly (← Command.commandElabAttribute.tableRef.get) (← IO.mkRef []) env
+  Command.lintersRef.set #[]
+  let opts' ← Language.Lean.reparseOptions opts
+  let mut st : Frontend.State :=
+    { commandState := Command.mkState env msgs opts', parserState, cmdPos := parserState.pos }
+  let mut unparsed := 0
+  let decls ← getOptionDecls
+  let lines := input.splitOn "\n"
+  repeat
+    let first := (inputCtx.fileMap.toPosition st.parserState.pos).line
+    let (done, st') ← (Frontend.processCommand { inputCtx }).run st
+    for cmd in st'.commands do
+      if cmd.hasMissing then
+        unparsed := unparsed + 1
+        -- every line it spans, to where the parser went on: whatever it skipped too
+        let last := (inputCtx.fileMap.toPosition st'.parserState.pos).line
+        let text := "\n".intercalate ((lines.drop (first - 1)).take (last + 1 - first))
+        IO.println (Json.mkObj [("unparsed_line", toJson first),
+          ("options", toJson (optionsNamed decls text))]).compress
+      for (name, value, pos) in setOptionsIn cmd do
+        IO.println (Json.mkObj [("name", Json.str name), ("value", Json.str value),
+          ("line", toJson (inputCtx.fileMap.toPosition pos).line)]).compress
+    st := { st' with commands := #[] }
+    if done then break
+  IO.println (Json.mkObj [("unparsed", toJson unparsed)]).compress
+  return 0
+
 /-! ## Where constants are declared
 
 `leanprof elab` looks the constants behind the work up in the environment of the
@@ -698,12 +968,16 @@ def main (args : List String) : IO UInt32 := do
     return 0
   if let ["--locate", request] := args then
     return ← Leanprof.ElabDriver.locate request
+  if let "--set-options" :: rest := args then
+    match Leanprof.ElabDriver.parseArgs {} rest with
+    | .ok a => return ← Leanprof.ElabDriver.setOptionsRun a
+    | .error e => IO.eprintln s!"leanprof-elab-driver: {e}"; return 2
   if let "--memory" :: rest := args then
     match Leanprof.ElabDriver.parseArgs {} rest with
     | .ok a => return ← Leanprof.ElabDriver.memoryRun a
     | .error e => IO.eprintln s!"leanprof-elab-driver: {e}"; return 2
   match Leanprof.ElabDriver.parseArgs {} args with
   | .error e =>
-    IO.eprintln s!"leanprof-elab-driver: {e}\nusage: leanprof-elab-driver [--compact] [--heartbeats] [--defs] [--counts] [--why] [--threshold N] [--setup FILE] FILE.lean"
+    IO.eprintln s!"leanprof-elab-driver: {e}\nusage: leanprof-elab-driver [--compact] [--heartbeats] [--defs] [--counts] [--why] [--sequential] [--threshold N] [--setup FILE] FILE.lean"
     return 2
   | .ok a => Leanprof.ElabDriver.run a

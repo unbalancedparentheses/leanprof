@@ -7,7 +7,9 @@
 # Linux x86-64 and arm64)
 # from the latest GitHub release, checked against its SHA256SUMS. When there
 # is no release, none for this platform, or the binary does not run here, it
-# clones the repository and builds from source (needs git and elan).
+# clones the repository and builds from source (needs git and elan). When the
+# release is older than the documentation (it lacks a command the docs
+# describe, such as build-memory), it says so and how to build from source.
 #
 # From a clone, it builds that clone:
 #   sh scripts/install.sh [BIN_DIR]
@@ -64,6 +66,25 @@ if [ -z "$mode" ]; then
 fi
 
 say() { echo "leanprof install: $*" >&2; }
+
+# the commands the documentation describes: those of `leanprof help` at this
+# revision of the script (scripts/install-check.py keeps them in step). A
+# release made before one of them existed lacks it.
+documented="run stat sample elab build-memory compare measure measure-pair judge report-md explain fix experiment html export-radar top dump mcp doctor help"
+
+# say which documented commands the installed command $1 (release $2) lacks,
+# and how to get them: a release older than the documentation
+check_commands() {  # CMD VERSION
+  have="$("$1" help 2>/dev/null | awk '/^  [a-z][a-z-]*  / { print $1 }')"
+  missing=""
+  for c in $documented; do
+    printf '%s\n' "$have" | grep -qx -- "$c" || missing="$missing $c"
+  done
+  [ -z "$missing" ] && return 0
+  say "warning: leanprof $2 is older than the documentation: it has no$(echo "$missing" | sed 's/ /, /g; s/^,//') command"
+  say "for every documented command, build from source instead (needs git and elan):"
+  say "  curl -sSfL https://raw.githubusercontent.com/$repo/main/scripts/install.sh | sh -s -- --source"
+}
 
 # samply, pinned: the release leanprof is tested with, and its archives' SHA256
 samply_version=0.13.1
@@ -226,6 +247,7 @@ install_release() {
     return 1
   fi
   link "$cmd"
+  check_commands "$cmd" "$version"
 }
 
 build() {  # ROOT

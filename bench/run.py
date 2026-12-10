@@ -14,7 +14,6 @@ and its reported call counts with the exact counts the program prints.
 """
 
 import argparse
-import glob
 import gzip
 import json
 import os
@@ -45,7 +44,8 @@ WORKLOAD_INFO = {
 }
 
 # name -> (description, executable, how it is built or run)
-#   build None: a plain `lake build`; a list: `leanprof run --keep` with those flags;
+#   build None: a plain `lake build`; a list: `leanprof run` with those flags (the
+#   instrumented executable it built, in leanprof's own build tree: `instrumented`);
 #   a string: a sampler or LeanProfiler, run on the given executable.
 CONFIGS = {
     "plain": ("no profiler (baseline)", "wl", None),
@@ -102,20 +102,17 @@ def sh(cmd, cwd=BENCH, env=None, check=True, capture=True):
     return r
 
 
-def remove_objects(project):
-    """What `leanprof run` does before an instrumented build, and what
-    undoes one: Lake does not notice a new LEAN_CC."""
-    for pat in [".lake/build/ir/**/*.c.o*", ".lake/packages/*/.lake/build/ir/**/*.c.o*"]:
-        for f in glob.glob(os.path.join(project, pat), recursive=True):
-            os.remove(f)
+def plain(project, exe):
+    """`exe` as `lake build` builds it: `leanprof run` never touches the project's build."""
+    return os.path.join(project, ".lake", "build", "bin", exe)
 
 
-def remove_exes(project, exes):
-    for exe in exes:
-        for f in glob.glob(os.path.join(project, ".lake", "build", "bin", exe)) + \
-                glob.glob(os.path.join(project, ".lake", "build", "bin", exe + ".*")):
-            os.remove(f)
-    shutil.rmtree(os.path.join(project, ".lake", "leanprof", "saved"), ignore_errors=True)
+def instrumented(project, report):
+    """The executable a `leanprof run` built and ran, from its report: it is in
+    leanprof's own build tree (`.lake/leanprof/build`), and the report says
+    where (`provenance.workload.binary`, relative to the project)."""
+    binary = json.load(open(report))["provenance"]["workload"]["binary"]
+    return os.path.join(project, binary)
 
 
 def binpath(cfg, exe):
@@ -125,8 +122,6 @@ def binpath(cfg, exe):
 def build(configs, project=BENCH, exes=("wl", "wlp", "wls", "wlh"), bins=BINS, smoke=("tiny", "1")):
     """Build every configuration once and keep its executable in `bins`."""
     sh(["lake", "build", "leanprof"], cwd=ROOT)
-    remove_objects(project)
-    remove_exes(project, exes)
     sh(["lake", "build", *exes], cwd=project)
     for cfg in configs:
         desc, exe, how = CONFIGS[cfg]
@@ -134,29 +129,25 @@ def build(configs, project=BENCH, exes=("wl", "wlp", "wls", "wlh"), bins=BINS, s
             exe = exes[0]
         os.makedirs(os.path.join(bins, cfg), exist_ok=True)
         if how is None or isinstance(how, str):
-            shutil.copy2(os.path.join(project, ".lake", "build", "bin", exe), os.path.join(bins, cfg, exe))
+            shutil.copy2(plain(project, exe), os.path.join(bins, cfg, exe))
     for cfg in configs:
         desc, exe, how = CONFIGS[cfg]
         if not isinstance(how, list):
             continue
         if exe not in exes:
             exe = exes[0]
-        log(f"  building {cfg}: leanprof run --keep {' '.join(how)} {exe}")
+        log(f"  building {cfg}: leanprof run {' '.join(how)} {exe}")
         t0 = time.time()
         smoke_json = os.path.join(OUT, f"smoke-{cfg}.json")
-        sh([LP, "run", "--keep", *how, "--json", smoke_json, exe, "--", *SMOKE.get(cfg, smoke)], cwd=project,
+        sh([LP, "run", *how, "--json", smoke_json, exe, "--", *SMOKE.get(cfg, smoke)], cwd=project,
            env={"LEANPROF_QUIET": "1"})
-        shutil.copy2(os.path.join(project, ".lake", "build", "bin", exe), os.path.join(bins, cfg, exe))
+        shutil.copy2(instrumented(project, smoke_json), os.path.join(bins, cfg, exe))
         if cfg == "retime":
             # what the second build compiled out: no row, no count in its reports
             out = [s["name"] for s in json.load(open(smoke_json)).get("compiled_out", [])]
             json.dump(out, open(os.path.join(bins, cfg, "compiled_out.json"), "w"))
             log(f"    compiled out: {', '.join(out) or 'nothing'}")
         log(f"    {time.time() - t0:.1f} s")
-    # back to the normal build, which `leanprof sample` uses
-    remove_objects(project)
-    remove_exes(project, exes)
-    sh(["lake", "build", *exes], cwd=project)
 
 
 # ---------------------------------------------------------------- tools
@@ -862,7 +853,7 @@ def lcb_inputs(work):
 
 def lcb_suite(src, reps, configs, skipped):
     """The real program: lean-compiler-backend compiling zlib, on a copy of
-    the project (leanprof run rebuilds it)."""
+    the project (leanprof run builds it again, in its own build tree)."""
     work = lcb_checkout(src)
     inputs = lcb_inputs(work)
     target = "aarch64-macos" if platform.machine() in ("arm64", "aarch64") else "x86_64-linux"
@@ -872,11 +863,9 @@ def lcb_suite(src, reps, configs, skipped):
     bins = os.path.join(WORK, "lcb-bins")
     log("building lean-compiler-backend")
     sh(["lake", "build", "leanprof"], cwd=ROOT)
-    remove_objects(work)
-    remove_exes(work, ["lcb"])
     sh(["lake", "build", "lcb"], cwd=work)
     # the command must work before it is timed: a failing run is fast
-    probe = sh([os.path.join(work, ".lake", "build", "bin", "lcb"), *args], cwd=work, check=False)
+    probe = sh([plain(work, "lcb"), *args], cwd=work, check=False)
     if probe.returncode != 0 or not os.path.getsize(os.path.join(OUT, "lcb.s")):
         sys.exit(f"lean-compiler-backend: `lcb {' '.join(args)}` failed ({probe.returncode}): {probe.stderr[-500:]}")
     for cfg in cfgs:
@@ -884,15 +873,11 @@ def lcb_suite(src, reps, configs, skipped):
         how = CONFIGS[cfg][2]
         if isinstance(how, list):
             log(f"  building lcb for {cfg}")
-            sh([LP, "run", "--keep", *how, "lcb", "--", *args], cwd=work, env={"LEANPROF_QUIET": "1"})
+            built = os.path.join(OUT, f"lcb-build-{cfg}.json")
+            sh([LP, "run", *how, "--json", built, "lcb", "--", *args], cwd=work, env={"LEANPROF_QUIET": "1"})
+            shutil.copy2(instrumented(work, built), os.path.join(bins, cfg, "lcb"))
         else:
-            remove_objects(work)
-            remove_exes(work, ["lcb"])
-            sh(["lake", "build", "lcb"], cwd=work)
-        shutil.copy2(os.path.join(work, ".lake", "build", "bin", "lcb"), os.path.join(bins, cfg, "lcb"))
-    remove_objects(work)
-    remove_exes(work, ["lcb"])
-    sh(["lake", "build", "lcb"], cwd=work)
+            shutil.copy2(plain(work, "lcb"), os.path.join(bins, cfg, "lcb"))
     times = {c: [] for c in cfgs}
     reports = {c: None for c in cfgs}
     order = list(cfgs)

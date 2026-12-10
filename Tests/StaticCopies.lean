@@ -9,6 +9,7 @@ copies has a version that does not. -/
 
 namespace Tests.StaticCopies
 open Leanprof
+open Lean (Json toJson)
 
 /-! ## Cases -/
 
@@ -56,6 +57,11 @@ open Leanprof
 /-- The update is in another function; the caller keeps the array. -/
 @[noinline] def interprocedural (xs : Array Nat) (n : Nat) : Array Nat × Array Nat :=
   (updateOpaque xs n, xs)
+
+/-- A second caller that keeps the array `updateOpaque` updates: the copies are
+`updateOpaque`'s, counted once, and both callers show them as inherited. -/
+@[noinline] def interproceduralAgain (xs : Array Nat) (n : Nat) : Array Nat × Nat :=
+  (updateOpaque xs n, xs.size)
 
 @[noinline] def interproceduralFixed (xs : Array Nat) (n : Nat) : Array Nat × Nat :=
   let size := xs.size
@@ -139,6 +145,7 @@ def measured (n : Nat) : IO (Array (String × Nat)) := do
   out := out.push ("nestedFixed", ← copiesIn fun _ => (nestedFixed (buckets 20 n) n).size)
   out := out.push ("emptyRetained", ← copiesIn fun _ => (emptyRetained n).1.size)
   out := out.push ("interprocedural", ← copiesIn fun _ => (interprocedural (arr 7 n) n).1.size)
+  out := out.push ("interproceduralAgain", ← copiesIn fun _ => (interproceduralAgain (arr 11 n) n).1.size)
   out := out.push ("interproceduralFixed", ← copiesIn fun _ => (interproceduralFixed (arr 8 n) n).1.size)
   out := out.push ("nestedHelper", ← copiesIn fun _ => (nestedHelper (buckets 30 n) n).size)
   out := out.push ("nestedHelperFixed", ← copiesIn fun _ => (nestedHelperFixed (buckets 40 n) n).size)
@@ -199,7 +206,7 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
   check "static copies: no function that does not copy is flagged"
     (!clean.any names.contains) s!"wrongly flagged {clean.filter names.contains}"
   check "static copies: the cases cover copies and fixes"
-    (expected.size == 16 && clean.size == 18) s!"copying {expected}, clean {clean}"
+    (expected.size == 17 && clean.size == 18) s!"copying {expected}, clean {clean}"
   check "static copies: an empty array's copy is counted, not flagged"
     (copying.contains "emptyRetained" && !names.contains "emptyRetained" && r.empty ≥ 1) s!"{r.empty}"
   -- the multi-threaded and caller-side causes
@@ -210,5 +217,33 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
   check "static copies: a loop that keeps its array is found at the caller"
     (match causeOf "loopKeeps", causeOf "interprocedural" with
      | some (.caller _ _ _ .held _), some (.caller _ _ _ (.usedAfter _) _) => true | _, _ => false) ""
+  -- the copies of a function two callers make copy are counted once, in it: the run's
+  -- report (here, one counting 7 copies in `updateOpaque`) confirms them in neither caller,
+  -- which both show them as inherited (#9)
+  let callee := "Tests.StaticCopies.updateOpaque"
+  let report := Json.mkObj [("scopes", Json.arr #[]), ("copies", Json.arr #[Json.mkObj [
+    ("function", Json.str callee), ("symbol", Json.str "l_Tests_StaticCopies_updateOpaque"), ("kind", Json.str "Array"),
+    ("shared", toJson (7 : Nat)), ("multi_threaded", toJson (0 : Nat)), ("persistent", toJson (0 : Nat)),
+    ("bytes", toJson (700 : Nat))]])]
+  let dir ← IO.FS.createTempDir
+  let path := dir / "report.json"
+  IO.FS.writeFile path report.compress
+  let opts : StaticCopies.Opts :=
+    { modules := #["Tests.StaticCopies"], build := false, report := some path.toString }
+  let a ← StaticCopies.analyze opts
+  IO.FS.removeDirAll dir
+  let callers := a.shown.filter (·.fnName == callee)
+  let decls := callers.map (Explain.lastComponent ·.decl)
+  check "static copies: both callers of the function that copies are flagged at the caller"
+    (decls.contains "interprocedural" && decls.contains "interproceduralAgain") s!"{decls}"
+  check "static copies: a callee's copies are not confirmed in each caller, but inherited, labelled as such"
+    (callers.all fun fl => fl.runtime == ("inherited", 0, 0) &&
+      fl.inherited == some { function := callee, kind := "Array", copies := 7, bytes := 700 } && fl.sharedWith == 1)
+    s!"{callers.map fun fl => (fl.decl, fl.runtime, fl.inherited.map (·.copies), fl.sharedWith)}"
+  let num (k : String) : Nat := (a.summary.getObjValAs? Nat k).toOption.getD 0
+  check "static copies: each copy counted once, in the function that copied"
+    (num "copies_confirmed" == 7 && num "bytes_confirmed" == 700 && num "confirmed" == 0 && num "inherited" == 2 &&
+      ((a.summary.getObjVal? "copying_functions").toOption.bind (·.getArr?.toOption)).map (·.size) == some 1)
+    (a.summary.getObjValD "copying_functions").compress
 
 end Tests.StaticCopies

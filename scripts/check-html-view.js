@@ -10,7 +10,9 @@
 // and, when there is one, a term or tactic of it; with --compare, every level
 // must compare with the base (a base column, or the base in its tiles); with
 // --same-ranges (a report compared with itself), every term or tactic of the
-// module and of the declaration must be "same" as in the base.
+// module and of the declaration must be "same" as in the base; with --apart
+// (two reports measured differently), the page must say so and compare nothing:
+// no level shows a base, there is no Comparison tab and no regression.
 "use strict";
 const { JSDOM, VirtualConsole } = require("jsdom");
 const fs = require("fs");
@@ -20,6 +22,9 @@ const page = args[0];
 const opt = (k) => { const i = args.indexOf(k); return i > 0 ? args[i + 1] : null; };
 const compare = args.includes("--compare");
 const sameRanges = args.includes("--same-ranges");
+const apart = args.includes("--apart");
+// the page may open on another tab (a regression opens the Comparison): go to the project view
+const anyTab = args.includes("--any-tab");
 const failures = [];
 const vc = new VirtualConsole();
 vc.on("jsdomError", (e) => failures.push("script error: " + e.message + (e.detail && e.detail.stack ? "\n" + e.detail.stack : "")));
@@ -41,6 +46,7 @@ function level(name, wantPanel) {
     [...doc.querySelectorAll("main .pv-tiles .tile .d")].some((d) => d.textContent.startsWith("base ")) ||
     [...doc.querySelectorAll("main .kv > div")].some((d) => d.textContent === "base");
   if (compare && !based) failures.push(name + ": nothing compared with the base");
+  if (apart && based) failures.push(name + ": compared with a base measured differently");
   if (sameRanges) {
     const p = [...doc.querySelectorAll("main .panel")].find((x) => /terms and tactics/i.test((x.querySelector("h2") || {}).textContent || ""));
     const tags = p ? [...p.querySelectorAll("tbody .tag")].map((t) => t.textContent) : [];
@@ -57,11 +63,14 @@ function click(panelStart) {
 }
 setTimeout(() => {
   const on = doc.querySelector("nav.tabs button.on");
-  if (!on || on.dataset.id !== "project") failures.push("the page does not open on the project view");
+  if (anyTab) {
+    w.history.pushState(null, "", "#project");
+    w.dispatchEvent(new w.PopStateEvent("popstate"));
+  } else if (!on || on.dataset.id !== "project") failures.push("the page does not open on the project view");
   level("project", "Folders and modules");
   const data = JSON.parse(doc.getElementById("leanprof-data").textContent);
   const elab = data.reports.find((r) => r.kind === "elab" && r.role !== "base");
-  const files = elab.data.files.slice().sort((a, b) => b.total_ns - a.total_ns);
+  const files = elab.data.files.slice().sort((a, b) => b.total - a.total);
   const file = opt("--module") || files[0].file;
   w.history.pushState(null, "", "#project~f=" + encodeURIComponent(file));
   w.dispatchEvent(new w.PopStateEvent("popstate"));
@@ -72,6 +81,13 @@ setTimeout(() => {
     if (click("Terms and tactics")) level("term or tactic", "Source");
   }
   w.history.back();
+  if (apart) {
+    const note = doc.getElementById("incomparable");
+    console.log("apart: " + (note ? note.textContent : "no note"));
+    if (!note || !/not compared/.test(note.textContent)) failures.push("the page does not say the reports are not compared");
+    if (doc.querySelector("nav.tabs button[data-id='diff']")) failures.push("the page has a Comparison tab");
+    if (/regression/.test((doc.querySelector(".verdict:not(#incomparable)") || {}).textContent || "")) failures.push("the page counts a regression");
+  }
   for (const f of failures) console.log("error: " + f);
   console.log(failures.length ? "FAIL" : "ok");
   process.exit(failures.length ? 1 : 0);

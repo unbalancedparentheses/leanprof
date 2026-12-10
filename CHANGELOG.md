@@ -6,6 +6,266 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
 
 ## [Unreleased]
 
+### Fixes from profiling a large project (Lean 4.34.1, 335 files, one dependency)
+
+- The v0.1.0 release binary, which `scripts/install.sh` fetches by default,
+  has no `build-memory`, which the README documents (#6). The next release
+  (0.2.0) must include it, with the fixes below and their schema changes;
+  [RELEASING.md](RELEASING.md) lists what that release must contain and
+  check. Until then the installer says so: it knows the commands the
+  documentation describes (those of `leanprof help` at its revision) and,
+  when the release it installed lacks any, names them and gives the command
+  that builds from source (`--source`). New `scripts/install-check.py` (in
+  CI) installs release archives made like v0.1.0 and like this revision.
+
+- `run`, `stat` and `measure` left a dependency's objects instrumented, and
+  the next plain `lake build` failed to link (`undefined symbol:
+  leanprof_dec_ref_cold`) (#3). An instrumented build happened in the
+  project's own build directories: each package's normal objects were set
+  aside, Lake compiled instrumented ones in their place, and the normal ones
+  were put back afterwards. Four rounds of review each found another way
+  for that to lose or leave objects (a `--no-deps` dependency compiled
+  during the run, Lake's artifact cache, a dependency on another
+  filesystem, a build directory inside the root's or shared with it, an
+  error after the build outside the rollback, a restore interrupted and
+  retried). The class is gone: leanprof now never moves, deletes or writes
+  anything in a project's build directories, the dependencies' included.
+  The instrumented build happens in leanprof's own tree,
+  `.lake/leanprof/build`: `leanprof-lake-builds` (LeanprofLakeHelper.lean),
+  built with the project's Lean the first time it is needed (about a
+  second, kept in `~/.cache/leanprof/lake-builds`), loads the workspace with
+  that Lean's Lake, replaces every package's `buildDir` with a directory of
+  that tree, refuses to build if any directory Lake would write to is
+  outside it, and builds the executable as `lake exe` does; the program
+  runs from there, with the environment `lake exe` gives it. Each of those
+  directories starts as a copy of the package's build without its objects,
+  libraries and executables (clones on copy-on-write filesystems), so
+  nothing is elaborated again; the tree stays between runs, recopying only
+  what changed and recompiling only changed objects unless the flags or
+  leanprof's wrapper changed. With `--no-deps`, a dependency's normal
+  objects are copied too and the wrapper compiles what Lake must still
+  compile for it as Lake would (`LEANPROF_ROOT_ONLY`): a dependency is no
+  longer instrumented at all. `--auto` tells the root package by its build
+  directory in that tree (`LEANPROF_ROOT_BUILD`). The instrumented build
+  has a Lake cache of its own (`.lake/leanprof/build/lake-cache`): Lake keys
+  a C object by inputs that do not include `LEAN_CC`. `--keep` is accepted
+  and changes nothing (the instrumented executable always stays); the
+  report says where it is (`provenance.workload.binary`, relative to the
+  project), which `bench/run.py` copies each configuration's from. The
+  program reads its functions' positions from the `.ilean` files of that
+  tree, which the helper names with each package's sources
+  (`LEANPROF_ILEAN_DIRS`): the project's own build may have none.
+  `explain` reads the C of that tree first (then the project's
+  `.lake/build/ir`), the code that ran: its evidence lines name it.
+  `leanprof doctor` says how large leanprof's tree is. What leanprof
+  0.1.0 and the development versions before this left aside
+  (`.lake/leanprof/normal-objects`, `.lake/leanprof/builds/`,
+  `.lake/leanprof/saved`) is left alone by `run`, which says so. `doctor`
+  puts a file set aside back only where its place is empty, drops the
+  copy where its place holds the same bytes, and otherwise replaces and
+  deletes nothing: no such version recorded what it compiled in a build,
+  nor its hash, so a build's file may be its instrumented object or a later
+  plain build's. Those places are reported (`legacy_set_aside` in `doctor
+  --json`: `differ`, and the stashes `left`), with how to rebuild. Nothing
+  in a build is judged by its name or contents any more: the marker every
+  instrumented object carried, and the scan of every package's build for
+  it (or for `leanprof_` in a project that seemed not to depend on
+  leanprof), are gone. The scan deleted leanprof's own normal objects when
+  leanprof is a path dependency (taken for "not a dependency") or the
+  project itself (the marker's text is a string of leanprof's own code).
+  Whether a project depends on leanprof is now whether Lake names a
+  package `leanprof` in its workspace (root, git or path dependency): a
+  path dependency was missed, so `run` also linked a second copy of the
+  runtime there.
+  `scripts/interrupt-check.py` (CI) checks every file of the project's
+  builds by hash before and after, with the builds read-only during the
+  runs: a run that works, whose program fails or whose link fails, SIGTERM,
+  SIGHUP, SIGINT (`run`, `measure`, `measure-pair`) and SIGKILL, a failed
+  runtime compile, a fresh clone with and without `--no-deps`, a dependency
+  never built, Lake's artifact cache written first by either build, with
+  Lake's default build directories, with `buildDir` configured in both packages, and with the
+  root's `leanLibDir` and `binDir` deeper than its `buildDir`; a dependency
+  building inside the root's build directory and one sharing it (`--no-deps`,
+  every package, a failing link); a dependency on another filesystem, also
+  when copying it fails partway; `doctor` on what 0.1.0 left, on two
+  records of one shared build directory, on a restore that fails after
+  one package and is retried, and on places a later build filled (left
+  as they are, and reported); and `doctor` after a plain `lake build` of
+  leanprof as a path dependency, as a git dependency, and as the project
+  itself, which changes no file of any build. A fresh clone's run checks that a
+  dependency's copy sites have its source positions.
+- Programs built with Lean 4.36 failed to link with leanprof's runtime
+  (`undefined symbol: lean_string_data`): Lean 4.36 implements
+  `String.toList` in Lean and no longer defines that function, though its
+  `lean.h` still declares it. The runtime's wrapper for it is compiled only
+  for earlier versions.
+- `explain --static` counted the copies of a function once per caller (#9):
+  `readPinned` and `checkStep` each "confirmed" the 117 copies (403.8 MiB)
+  that the run counted in `Sha256.pad`, which both call. A flag found
+  through a caller now has only the copies the report counts in the caller
+  itself; the callee's are `inherited`, shown at each such caller and
+  labelled so ("inherited: 117 copies ... counted in Sha256.pad, the
+  function with the update, which 1 other caller also shows"), and counted
+  once, at the function that copied: `copying_functions`,
+  `copies_confirmed` and `bytes_confirmed` in `static.json`, and the
+  summary line. The static schema is now version 2 (`runtime.copies` of a
+  caller's flag no longer includes the callee's); the MCP `static_copies`
+  tool and the editor hints show `inherited`. `Tests/StaticCopies.lean`
+  checks two callers of one copying function.
+- `elab --heartbeats` wrote heartbeats into fields named `total_ns`,
+  `elab_ns`, `kernel_ns`, `compile_ns`, `lint_ns` and `wall_ns` (#7).
+  `elab.json` is now version 4 (schema `leanprof.elab` version 2): the
+  costs are `total`, `elab`, `kernel`, `compile` and `lint`, in the
+  report's `unit`, and the report's total is `total`; the one field left
+  with `_ns`, each file's `wall_ns`, is nanoseconds in either unit. Readers
+  of version 3 keep working: every command, the HTML report, the MCP server
+  and `#leanprof` rename its fields as they load it
+  (`Contract.upgradeReport`); a version below 3 is refused with "profile
+  again", one above 4 with "update leanprof". Scripts reading `elab.json`
+  must read `total` (and the other new names) instead. What version 3
+  gained late is in version 4 as it was (each declaration's `seq`,
+  `tc_tree`, whose costs are in `unit` and zero for a file whose times are
+  not reported, and `two_pass`), except `two_pass.pass1_ranking`'s
+  `total_ns`, now `total`, renamed on reading too. `export-radar` reads an
+  elab report through the same renaming (its top-level metric is `total`,
+  the files' costs added up, not a wall-clock time), and
+  `scripts/publish-site.py` writes its merged summary as version 4 and
+  profiles again a batch whose checkpoint is of another version. With
+  `--counts`, `--two-pass` says which files only its first pass profiled,
+  which records no counts (`counts_missing`). `Tests/Elab.lean`
+  checks the renaming and the refusals; the regress golden check
+  (`scripts/regress-check.py`) still renders its version-3 fixtures
+  unchanged.
+- `elab --counts` lost its counts without saying so (#4). Three causes:
+  `--compact` (and `--no-defs`) records no counts, and dropped `--counts`
+  silently; the counters are messages, so `#guard_msgs` around an `#eval`
+  failed with them; and a warning they bring out became an error with the
+  package's `warningAsError`. In the last two cases `elab` profiled the
+  file again without `diagnostics` and said only "errors with `diagnostics`
+  on" on stderr, while `elab.json` still had `"counts": true`. The counting
+  run now turns `warningAsError` off after the package's options (the
+  driver; `lean` gets a setup file of its own, as a setup's options
+  override `-D`), and the driver runs the command under `#guard_msgs` with
+  `diagnostics` off. Counts still missing are reported with the reason, in
+  the text ("no exact counts (--counts) for N of M files", per reason) and
+  in `elab.json` (`counts_missing` grouped by reason, `counts` and
+  `counts_missing` per file); `compare` does not compare a declaration's
+  counts where either report has none for its file, and says why. New
+  `scripts/counts-check.py` (in CI) covers a package with
+  `warningAsError`, `#guard_msgs`, a nested inductive type (Lean still
+  fails on it with `diagnostics` on: reported) and `--compact`.
+  A file could also turn the counters off itself (`set_option diagnostics
+  false`, or a `diagnostics.threshold`), and the report said `counts:
+  true` with no counters. The driver now keeps the options a profile needs
+  whatever the file sets: after a `set_option` command (and the one `...
+  in` expands to) they are set again, and a term's or tactic's `set_option
+  ... in` of one of them is checked and ignored; every command is checked
+  afterwards, so code other than `set_option` that changes them is seen
+  too. With `lean` (no driver), where a file's `set_option` wins, and when
+  the driver sees such a change, the file is profiled again without
+  counts and `counts_missing` says which option, on which line. With
+  `lean`, the file's `set_option`s are read by Lean's own parser (the
+  driver's `--set-options`: the file's imports and setup loaded, every
+  command parsed as `lean` parses it), not by a scan of lines, which missed
+  a value on the next line. Nothing of the file is run there but what
+  decides how the rest parses, with Lean's own elaborators (`namespace`,
+  `section`, `end`, `open`, and the parser a `syntax`, `notation`, `macro`
+  or `elab` declares, not its rules); an imported command ran there too
+  before, so its effects (a file written) happened twice. Nor do the
+  imports' initializers run there (an `initialize` that writes a file
+  wrote it twice): the imports are loaded with every extension's imported
+  entries but no `[init]` declaration run, no plugin or shared library
+  loaded; what only an initializer declares is missing, and a command
+  needing it counts as not parsed. And the options
+  are read before the file is elaborated, so a file that turns the counters
+  off is elaborated once, without them, not once with and again without;
+  when they cannot all be read (no driver for that Lean, or a command that
+  does not parse without elaborating the file and names one of the
+  options the profile sets, on one of its lines), the file's counts and
+  times are said to be missing, with why. A command that does not parse
+  there (notation an imported command declares when it runs) but names
+  none of those options cannot set them, as no `set_option` can without
+  naming its option: the file keeps its counts and times (the driver
+  prints, for each such command, the registered options its lines name). Under `#guard_msgs`, a `set_option
+  ... in` (`maxHeartbeats`) turned the counters back on for the guarded
+  command, the guard failed and the whole file lost its counts: the
+  commands `#guard_msgs` checks keep them off.
+- The `Kernel` kind total and the per-file kernel columns disagreed (#8):
+  5.3 G heartbeats against 2.3 G on the project. The columns split each
+  command by its first child (an `Elab.async` task whose first child was
+  `Kernel` was all kernel work, anything else all elaboration), so the
+  kernel's work inside elaboration (`decide +kernel` in a tactic) counted
+  as elaboration there and as `Kernel` by kind. Both views now come from
+  the same self times: kernel work is the self time of `Kernel` nodes,
+  wherever they are; compiler and linter work are `Compiler*` and
+  `Elab.lint` and what runs under them; elaboration is the rest. The kernel
+  columns of the files and declarations add up to the `Kernel` kind, the
+  text report says so under the kinds, and with `--compact` (which does
+  not trace inside terms and tactics) it says that kernel work in a tactic
+  counts as elaboration. `Tests/Elab.lean` checks the split.
+- `elab`'s per-declaration times (in seconds, `--compact` or not) counted
+  the time a declaration waited for a worker thread (#5): one run reported
+  3,543 s of compile time for 1,307 s of CPU in 2 min 10 s, and about 20
+  one-line `decide +kernel` theorems of a 45 s file each showed the same
+  38.4 s. Lean elaborates proofs on worker threads and a trace node's time
+  is wall time. When it measures time, `elab` now elaborates one
+  declaration at a time (`Elab.async` off; the driver's new `--sequential`,
+  `-DElab.async=false` and the profile's setup file for `lean`), so each
+  time is the declaration's own work and they add up to no more than the
+  file's wall time; `elab.json` says so (`"sequential": true`, also in the
+  provenance) and so does the text. A large file takes as long as the sum
+  of its declarations. Heartbeats keep Lean's parallel elaboration. Time
+  reports from earlier versions are not comparable with new ones. New
+  `scripts/elab-time-check.py` (in CI): eight theorems doing the same work
+  show about the same time (they showed 0.09 s to 0.68 s), adding up to no
+  more than the process's wall time.
+  A file's `set_option Elab.async true` won over the driver's setting, and
+  the report still said `sequential: true` (declaration times 3.9 times the
+  process's wall time). The driver now keeps `Elab.async` off as it keeps
+  the counters on (above). With `lean`, and whenever Lean traces
+  `Elab.async` work in a time profile, the file's declarations are left out
+  of the report and said so: the file has `sequential: false` and
+  `times_missing` (why), the report's `sequential` is true only when every
+  file was elaborated one declaration at a time, and `times_missing` groups
+  the others by reason. `elab --since-last` and `compare` no longer put a
+  time profile made in parallel (every one made before, by v0.1.0 too)
+  beside one made a declaration at a time: the difference file says
+  `comparable: false` with the `reason` and how each was `measured`, and
+  `compare` says why and exits with 2 (`comparable` and `reason` in
+  `compare --json`); heartbeats compare as before. A file left out that way
+  had only its declaration rows dropped: its own total, the report's and
+  the operation kinds' kept the waits (5.1 s for a 1.3 s process). All of
+  that file's times now go (its counts stay), the text marks the file, and
+  such a report is `time, partial`: not compared with any report, not even
+  another partial one. `leanprof html` compared what `compare` refuses (a
+  1 s declaration made a declaration at a time against 4 s in parallel
+  showed a 300% regression): it now uses the same rule, shows both reports
+  and says why they are not compared (`incomparable` in the page's data).
+  `report-md` (the pull-request comment) did not check at all: it showed
+  +319.86% between a sequential and a parallel time profile, and given a
+  heartbeat profile against a time profile it wrote 10,179,207 heartbeats
+  as 10.18 ms, exiting 0 both times. It now uses the same rule
+  (`Leanprof.Regress.elabIncomparable`, shared by the three): the comment
+  says the compile costs were not compared and why, writes neither side's
+  cost, and `report-md` exits 2 (the GitHub Action posts the comment and
+  fails). New `scripts/check-html-incomparable.py` (CI) checks `compare`,
+  `html` and `report-md` on the same pairs.
+- `run --retained` named an object's own kind among what holds it ("held
+  by: constructor, Array, IO.Ref" for the pairs an Array holds) when the
+  runtime was compiled with gcc, as on Linux CI. A chain of holders folds
+  runs of one kind of holder by comparing steps as bytes, and a step's
+  padding is not kept when it is returned by value: gcc left garbage there.
+  A step and a path now have no padding (named fields, zeroed, checked by
+  `_Static_assert`).
+- The runtime did not compile with Lean's 4.38 nightlies, whose `lean.h`
+  no longer defines `LeanMPZ` (tag 250, now unused): big numbers are
+  classified by that tag only where `lean.h` defines it.
+- On Linux, `run`, `measure` and `measure-pair` wrote the program's output
+  to `/tmp/leanprof-perf-out-PID.tmp` and `-err-`, names another user of
+  the machine could create first as links to a file of yours: the output
+  now goes to a directory only you can enter (`IO.FS.createTempDir`),
+  removed afterwards.
+
 ### `elab --why`: unfold your own wrapper first
 
 - A new finding, `wrapper`: when a declaration names a definition of the

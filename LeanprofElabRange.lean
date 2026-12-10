@@ -121,11 +121,29 @@ def githashOf (cmd : String) : IO (Option String) := do
 /-- Hex digits of a string's hash. -/
 def hexHash (s : String) : String := String.ofList (Nat.toDigits 16 (hash s).toNat)
 
-/-- Where the driver for the Lean at `sysroot` (commit `commit`) is kept:
-`cacheDir/drivers/COMMIT-KEY/`, the key naming this driver source and that Lean's
-directory (the driver is linked against that Lean's shared library, where it is). -/
-def cachedDriverDir (sysroot : FilePath) (commit : String) : IO FilePath :=
-  return (← cacheDir) / "drivers" / s!"{commit.take 12}-{hexHash (driverSource ++ memstatSource ++ "\x00" ++ sysroot.toString)}"
+/-- A program leanprof builds with a project's Lean, from a source compiled into
+the command, when that Lean is not its own: `leanprof-elab-driver`, which loads
+that Lean's `.olean` files, and `leanprof-lake-builds`, which runs that Lean's
+Lake. Each answers `--githash` with the Lean commit it is built with. -/
+structure Helper where
+  /-- its executable's file name -/
+  exe : String
+  /-- its Lean source, and the file it is written to -/
+  source : String
+  sourceFile : String
+  /-- C files compiled with the system's compiler and linked in: (file name, source) -/
+  cSources : Array (String × String) := #[]
+  /-- shared libraries of that Lean to link beyond the core ones (`Lake_shared`) -/
+  libs : Array String := #[]
+  /-- where builds are kept under `cacheDir` -/
+  cacheSubdir : String
+
+/-- Where `h` built for the Lean at `sysroot` (commit `commit`) is kept:
+`cacheDir/SUBDIR/COMMIT-KEY/`, the key naming its sources and that Lean's
+directory (it is linked against that Lean's shared libraries, where they are). -/
+def Helper.cachedDir (h : Helper) (sysroot : FilePath) (commit : String) : IO FilePath :=
+  let sources := h.source ++ String.join (h.cSources.toList.map (·.2))
+  return (← cacheDir) / h.cacheSubdir / s!"{commit.take 12}-{hexHash (sources ++ "\x00" ++ sysroot.toString)}"
 
 /-- The core shared libraries of the Lean at `sysroot` (`libInit_shared`,
 `libleanshared`, `libleanshared_1`, ...), as linker flags: the driver's code calls
@@ -140,51 +158,60 @@ def sharedLibFlags (lib : FilePath) : IO (Array String) := do
     else none
   return (names.qsort (· < ·)).map ("-l" ++ ·)
 
-/-- Build the driver for the Lean at `sysroot` (commit `commit`) with that Lean:
-`lean -c` on the driver's source, then `leanc`, linked against that Lean's shared
+/-- Build `h` for the Lean at `sysroot` (commit `commit`) with that Lean, into
+`dir`: `lean -c` on its source, then `leanc`, linked against that Lean's shared
 libraries (as `lean` itself is). Built in a directory of its own and moved into
 place when it runs and reports `commit`, so a failed or concurrent build never
-leaves a broken driver behind. -/
-def buildDriver (sysroot : FilePath) (commit : String) (dir : FilePath) : IO (Except String FilePath) := do
-  let final := dir / driverExe
+leaves a broken program behind. -/
+def Helper.build (h : Helper) (sysroot : FilePath) (commit : String) (dir : FilePath) :
+    IO (Except String FilePath) := do
+  let final := dir / h.exe
   let stage : FilePath := dir.toString ++ s!".build-{← IO.Process.getPID}-{← IO.monoNanosNow}"
   try
     IO.FS.createDirAll stage
-    let src := stage / "LeanprofElabDriver.lean"
-    IO.FS.writeFile src driverSource
-    IO.FS.writeFile (stage / "memstat.c") memstatSource
+    let src := stage / h.sourceFile
+    IO.FS.writeFile src h.source
+    for (f, text) in h.cSources do IO.FS.writeFile (stage / f) text
     let lib := sysroot / "lib" / "lean"
     -- that Lean's own library and compiler, not those of the project or of leanprof's `run`
     let env : Array (String × Option String) :=
       #[("LEAN_PATH", none), ("LEAN_SYSROOT", some sysroot.toString), ("LEAN_CC", none), ("LEAN_CFLAGS", none)]
-    let steps : List (String × Array String) := [
-      ((sysroot / "bin" / "lean").toString, #["-c", (stage / "driver.c").toString, src.toString]),
-      -- with the system's compiler: `leanc` has no system headers (`mach/mach.h`)
-      ("cc", #["-c", "-O2", "-fPIC", "-I", (sysroot / "include").toString, (stage / "memstat.c").toString,
-        "-o", (stage / "memstat.o").toString]),
-      ((sysroot / "bin" / "leanc").toString, #["-O3", "-o", (stage / driverExe).toString, (stage / "driver.c").toString,
-        (stage / "memstat.o").toString, "-rdynamic", "-L", lib.toString, s!"-Wl,-rpath,{lib}"] ++ (← sharedLibFlags lib))]
+    -- the C files with the system's compiler: `leanc` has no system headers (`mach/mach.h`)
+    let objs := h.cSources.map fun (f, _) => (stage / (f ++ ".o")).toString
+    let cc := h.cSources.toList.map fun (f, _) =>
+      ("cc", #["-c", "-O2", "-fPIC", "-I", (sysroot / "include").toString, (stage / f).toString,
+        "-o", (stage / (f ++ ".o")).toString])
+    let steps : List (String × Array String) :=
+      [((sysroot / "bin" / "lean").toString, #["-c", (stage / "main.c").toString, src.toString])] ++ cc ++
+      [((sysroot / "bin" / "leanc").toString, #["-O3", "-o", (stage / h.exe).toString, (stage / "main.c").toString] ++
+        objs ++ #["-rdynamic", "-L", lib.toString, s!"-Wl,-rpath,{lib}"] ++ h.libs.map ("-l" ++ ·) ++
+        (← sharedLibFlags lib))]
     for (cmd, args) in steps do
       let out ← IO.Process.output { cmd, args, env, cwd := stage }
       if out.exitCode != 0 then
         let msg := (out.stdout ++ out.stderr).trimAscii.toString
         throw <| IO.userError s!"{(cmd : FilePath).fileName.getD cmd} failed: {String.ofList (msg.toList.take 600)}"
-    if (← githashOf (stage / driverExe).toString) != some commit then
-      throw <| IO.userError "the driver it built does not run"
-    -- several `elab`s at once: the first to finish puts it in place, the others use it
+    if (← githashOf (stage / h.exe).toString) != some commit then
+      throw <| IO.userError s!"the {h.exe} it built does not run"
+    -- several at once: the first to finish puts it in place, the others use it
     unless ← final.pathExists do
       IO.FS.createDirAll dir
-      IO.FS.rename (stage / driverExe) final
+      IO.FS.rename (stage / h.exe) final
     IO.FS.removeDirAll stage
     return .ok final
   catch e =>
     try IO.FS.removeDirAll stage catch _ => pure ()
     return .error s!"{e}"
 
+/-- `leanprof-elab-driver`, as built for a Lean other than leanprof's. -/
+def driverHelper : Helper :=
+  { exe := driverExe, source := driverSource, sourceFile := "LeanprofElabDriver.lean",
+    cSources := #[("memstat.c", memstatSource)], cacheSubdir := "drivers" }
+
 /-- The driver to elaborate with, or why there is none. It must be built with the same
 Lean (same commit) as the project's `lean`: the one built with leanprof when that is
 the project's Lean, else the one built for the project's Lean, by that Lean, the
-first time it is needed (`buildDriver`), and kept in `cacheDir` for the next runs.
+first time it is needed (`Helper.build`), and kept in `cacheDir` for the next runs.
 `LEANPROF_ELAB_DRIVER` names a driver to use as it is. -/
 def findDriver (lean : String) (sysroot : FilePath) : IO (Except String String) := do
   let some theirs ← githashOf lean | return .error s!"{lean} does not run"
@@ -197,7 +224,7 @@ def findDriver (lean : String) (sysroot : FilePath) : IO (Except String String) 
   -- the driver next to this program is built with this program's Lean
   if let some p ← bundledDriver then
     if Lean.githash == theirs then return .ok p.toString
-  let dir ← cachedDriverDir sysroot theirs
+  let dir ← driverHelper.cachedDir sysroot theirs
   let cached := dir / driverExe
   if ← cached.pathExists then return .ok cached.toString
   -- `Lean (version 4.34.1, arm64-apple-darwin, commit ..., Release)` as `Lean 4.34.1`
@@ -206,7 +233,7 @@ def findDriver (lean : String) (sysroot : FilePath) : IO (Except String String) 
     | none => s!"Lean {theirs.take 12}"
   IO.eprintln s!"leanprof: building leanprof-elab-driver for the project's {version} (once; kept in {dir})"
   let t0 ← IO.monoMsNow
-  match ← buildDriver sysroot theirs dir with
+  match ← driverHelper.build sysroot theirs dir with
   | .ok p =>
     IO.eprintln s!"leanprof: built in {(← IO.monoMsNow) - t0} ms"
     return .ok p.toString

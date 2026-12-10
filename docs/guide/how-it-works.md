@@ -37,39 +37,80 @@ None of these reads wait for earlier instructions; both ends of a scope
 read the same way, and calibration measures the probes with the same
 reads.
 
-## Dependencies are rebuilt, then put back
+## Dependencies are rebuilt, in leanprof's own build tree
 
-Lake does not notice a new `LEAN_CC`, so `run`, `stat`, `measure` and `top`
-move the compiled objects (`*.c.o*` with Lake's trace files) of the root
-package and of every dependency in `lake-manifest.json` (git packages under
-`.lake/packages`, path packages where they are) to
-`<package>/.lake/leanprof/normal-objects/`. Lake then recompiles every
-package's C through the wrapper, so copies inside a dependency are seen
-with no setup. Afterwards the instrumented objects are deleted and the
-normal ones moved back, with the normal executable, so the next `lake build`
-recompiles nothing. A run that was interrupted (or used `--keep`) is undone
-at the start of the next one, and by `leanprof doctor`.
+Lake does not notice a new `LEAN_CC`: objects compiled without it are up to
+date as far as Lake knows. So `run`, `stat`, `measure` and `top` build in a
+tree of leanprof's own, `.lake/leanprof/build`, and leave the project's
+build directories, the dependencies' included, as they are: leanprof never
+moves, deletes or writes anything in them. `leanprof-lake-builds`, built
+with the project's Lean the first time it is needed (about a second; kept in
+`~/.cache/leanprof/lake-builds`), loads the workspace with that Lean's Lake,
+replaces each package's `buildDir` with a directory of that tree, checks
+that every directory Lake would write to (`buildDir`, `irDir`, `binDir`, the
+library directories) is in it, and builds the executable as `lake exe`
+would. `lake env` runs first, so dependencies a fresh clone has not
+downloaded yet are downloaded before anything is built.
 
-Interrupted runs are safe without either. While a program or build runs,
+Each of leanprof's build directories starts as a copy of the package's own
+build: its `.olean`, `.ilean`, `.c` and Lake's records, so nothing Lake has
+elaborated is elaborated again, but not its C objects, libraries and
+executables, which Lake then compiles through the wrapper. The copies keep
+their times and are clones where the filesystem makes them (copy-on-write,
+`cp --reflink=auto`, `cp -c` on macOS: no space taken until one of them
+changes); elsewhere they take the space of the build they copy. The tree
+stays between runs: the next run copies only the files that changed, and
+recompiles only the objects whose code changed, unless the flags did
+(`--auto`, `--allocs`, `--no-deps`...) or leanprof's wrapper and headers,
+which remove every object built with the earlier ones. The executable is
+linked again each time. `leanprof doctor` says how large the tree is;
+deleting it is always safe.
+
+With `--no-deps`, a dependency's normal objects are copied too, and Lake
+compiles only those it never built, or that are out of date, through the
+wrapper, which compiles them as Lake would (no probes): only the root
+package is instrumented. A dependency that builds in the root's own build
+directory (`buildDir = ".."` at `bld/dep` of a root building in `bld`)
+shares it in leanprof's tree too, and is instrumented with the root.
+
+Interrupting a run needs nothing undone. While a program or build runs,
 `leanprof` catches SIGINT, SIGTERM and SIGHUP, passes TERM and HUP (and an
 INT another process sent; a terminal's Ctrl-C reaches the program already)
-on to it, puts the normal build back and exits with 128 + the signal.
-SIGKILL cannot be caught: for it, Lake's records (`.trace`, `.hash`) of the
-instrumented objects and executable are deleted as soon as they are built,
-so a plain `lake build` after a killed run compiles normal objects again
-instead of keeping instrumented ones (which carried the runtime and printed
-a report from every later build). The costs, measured on concrete (114
-objects, Apple M5 Max, load 5–8): deleting the records 0.04 s per run;
-after a SIGKILL, the next plain `lake build` 14.2 s instead of 0.2 s (the
-next `leanprof run` or `doctor` instead puts the stashed objects back
-without compiling); catching signals nothing. Keeping instrumented objects
-out of `.lake/build` altogether would need a second build directory, which
-Lake takes only from the lakefile (`buildDir`); a copy of the workspace's
-build would cost a copy of `.lake/build` (611 MB for concrete) per run.
-`scripts/interrupt-check.py` (CI) checks each signal. `--no-deps` sets aside only the root
-package's objects: faster when the dependencies are large, but copies inside
-them are not counted (unless they were never built, in which case Lake
-builds them through the wrapper and leanprof leaves them so).
+on to it, and exits with 128 + the signal. After SIGKILL, or a failure at
+any step, the project's build is as it was; leanprof's tree is completed by
+the next run (a file copied partway has another time than the original, and
+is copied again). `scripts/interrupt-check.py` (CI) checks every file of
+the project's builds by hash, and runs with them read-only, after a run
+that works, one whose program or link fails, each signal and SIGKILL, a
+fresh clone, a dependency never built, build directories nested in or
+shared with the root's, a dependency on another filesystem (also when
+copying it fails), and Lake's artifact cache.
+
+Lake's artifact cache (Lean 4.2x and later; read by default, written when
+`LAKE_ARTIFACT_CACHE` or `enableArtifactCache` is on) keys a C object by
+inputs that do not include `LEAN_CC`. With the user's cache, an instrumented
+build would take the normal objects from it (and count nothing), and the
+instrumented ones it wrote would come back in a later plain build, in this
+project or any other copy of it. So the instrumented build gets a cache of
+its own, `.lake/leanprof/build/lake-cache`, emptied with the objects when the
+flags change.
+
+Versions of leanprof before 0.2.0 built in the project's own build
+directories, setting each package's normal objects aside and putting them
+back afterwards; an interrupted run could leave them aside (in
+`.lake/leanprof/normal-objects`, `.lake/leanprof/builds/` and
+`.lake/leanprof/saved`). `leanprof run` says so and leaves them.
+`leanprof doctor` puts a file set aside back only where its place is
+empty, and drops the copy set aside where its place holds the same bytes.
+It replaces and deletes nothing else: none of those versions recorded what
+it compiled in a build, nor a hash of it, so a file in a build may be an
+instrumented object of that run or a later plain build's, and nothing in a
+build is judged by its name or its contents. Such places are reported
+(`legacy_set_aside` in `doctor --json`), with the fix: if a plain
+`lake build` fails to link or its program writes leanprof reports, `lake
+clean` the package and build again, then delete what is still set aside.
+Putting back again after an interruption, or two records of one shared
+build directory, lose nothing.
 
 ## Self-check: is copy detection working?
 

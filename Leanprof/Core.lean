@@ -131,7 +131,9 @@ end Leanprof
 namespace Leanprof
 
 /-- `file:line` of a declaration as the report shows it, from the `.ilean`
-files under `LEANPROF_ILEAN_DIR` (default `.lake/build/lib/lean`), or `""`. -/
+files under `LEANPROF_ILEAN_DIR` (default: the directories `LEANPROF_ILEAN_DIRS`
+lists, which leanprof sets for a program it built, else `.lake/build/lib/lean`
+and each dependency's), or `""`. -/
 @[extern "leanprof_where"]
 opaque whereIs (decl : @& String) : BaseIO String
 

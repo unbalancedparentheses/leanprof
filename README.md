@@ -40,7 +40,8 @@ leanprof html                        # interactive flame graphs, Gantt timeline 
 ```
 
 Your project needs **no changes**: leanprof compiles its runtime for your Lean
-version and restores your normal build afterwards. The installer also fetches
+version and builds the instrumented program in a tree of its own
+(`.lake/leanprof/build`), leaving your build as it is. The installer also fetches
 [samply](https://github.com/mstange/samply) 0.13.1 (pinned, checksum-verified)
 for CPU sampling when none is on `PATH` (`--samply` fetches without asking;
 `leanprof doctor` checks setup). See [install](#install) for platforms and
@@ -112,8 +113,8 @@ has**.
   stacks perf cuts short: deep recursion 1.2 points off its true share,
   against samply's 14.8.
 - **Nothing to change in your project:** any Lake project, from outside,
-  every function with `--auto`, dependencies included, and your normal
-  build put back afterwards. LeanProfiler and LeanBench need code in your
+  every function with `--auto`, dependencies included, built in
+  leanprof's own build tree: your project's build is never touched. LeanProfiler and LeanBench need code in your
   project.
 
 **Compile time, with causes**
@@ -670,11 +671,13 @@ dedicated host and are not re-run by the scripts.
   others get advice, not code. The experiment guard is conservative: a
   candidate that changes a theorem's statement, or optimizes a function its
   theorems mention, is INCONCLUSIVE and needs a human review.
-- **Interrupted runs.** INT, TERM and HUP put the normal build back.
-  After `kill -9`, Lake's records of the instrumented objects are already
-  gone, so the next `lake build` recompiles them normally; with `--no-deps`,
-  a dependency compiled for the first time during the run stays
-  instrumented until rebuilt.
+- **Disk space.** Instrumented builds happen in `.lake/leanprof/build`, a
+  copy of the project's build (without its objects) that stays between runs
+  so the next run recompiles only what changed. On a copy-on-write
+  filesystem (Btrfs, XFS, APFS) the copies are clones and take no space; on
+  others they take as much as the builds they copy. `leanprof doctor` says
+  how large it is; deleting it is always safe. Interrupting or killing a run
+  never leaves anything to clean up in the project's build.
 - **`elab` without the driver** (`--no-driver`, or when the driver fails to
   build) prints trace descriptions on one line, so steps cut to
   `term do [...]` are not counted as repeated work, and term ranges are

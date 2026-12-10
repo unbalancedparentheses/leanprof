@@ -158,6 +158,10 @@
             "executable": {
               "type": "string"
             },
+            "binary": {
+              "type": "string",
+              "description": "the binary that ran: relative to the directory leanprof ran in when under it (`run`'s instrumented build, under `.lake/leanprof/build`)"
+            },
             "args": {
               "type": "array",
               "items": {

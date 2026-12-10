@@ -520,11 +520,11 @@ partial def irHashes (dir : FilePath) : IO (Std.HashMap String String) := do
 
 /-- Heartbeats per declaration, from an `elab --heartbeats` report. -/
 def heartbeatsOf (path : FilePath) : IO (Std.HashMap String Float) := do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
+  let j ← Contract.readReport path
   let mut m : Std.HashMap String Float := {}
   for sc in jarr j "scopes" do
     let key := if (jstr sc "key").isEmpty then s!"{jstr sc "name"} {jstr sc "pos"}" else jstr sc "key"
-    m := m.insert key (m.getD key 0 + Explain.jnum sc "total_ns")
+    m := m.insert key (m.getD key 0 + Explain.jnum sc "total")
   return m
 
 def hbTotal (m : Std.HashMap String Float) : Float := m.fold (fun a _ v => a + v) 0
@@ -532,7 +532,7 @@ def hbTotal (m : Std.HashMap String Float) : Float := m.fold (fun a _ v => a + v
 /-- The files of an `elab` report whose profile stops at an error (`file: line: message`):
 their heartbeats are incomplete, so the report cannot show an improvement. -/
 def incompleteFiles (path : FilePath) : IO (Array String) := do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
+  let j ← Contract.readReport path
   return (jarr j "files").filterMap fun f =>
     if Explain.jnum f "errors" > 0 then some s!"{jstr f "file"}:{String.ofList (((jstr f "first_error").replace "\n" " ").toList.take 200)}" else none
 

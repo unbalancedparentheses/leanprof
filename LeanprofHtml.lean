@@ -1,5 +1,7 @@
 import Lean.Data.Json
 import Leanprof.Core
+import Leanprof.Contract
+import Leanprof.Regress
 import LeanprofHtml.Assets
 
 /-!
@@ -373,9 +375,19 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
   let mut loaded : Array (String × String × Json) := #[]
   for f in files do
     let j ← match Json.parse (← IO.FS.readFile f) with
-      | .ok j => pure j
+      | .ok j => IO.ofExcept (Leanprof.Contract.upgradeReport j |>.mapError (s!"{f}: " ++ ·))
       | .error e => throw <| IO.userError s!"{f}: not JSON ({e})"
     loaded := loaded.push (f, kindOf j, j)
+  -- two compile-time reports measured differently are not compared, as `leanprof compare`
+  -- refuses them (`Leanprof.Regress.elabIncomparable`): the page shows each, and why
+  let elabs := loaded.filter (kindClass ·.2.1 == kindClass "elab")
+  let incomparable : Array Json := match elabs[0]?, elabs[1]? with
+    | some (_, _, b), some (_, _, n) => match Leanprof.Regress.elabIncomparable b n with
+      | some why => #[Json.mkObj [("kind", Json.str "elab"), ("reason", Json.str why)]]
+      | none => #[]
+    | _, _ => #[]
+  for i in incomparable do
+    IO.eprintln s!"leanprof html: the compile-time reports are not compared: {i.getObjValD "reason" |>.getStr? |>.toOption |>.getD ""}"
   let mut reports : Array Json := #[]
   let mut positions : Array String := #[]
   let mut siteMap : Array (String × Json) := #[]
@@ -473,7 +485,7 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
       -- slim the inline index.html payload: ranges and per-file source live in modules/ chunks
       j := j.setObjVal! "ranges" (Json.arr #[])
       let sortedScopes := allScopes.qsort fun a b =>
-        ((a.getObjVal? "total_ns").toOption >>= numOf).getD 0 > ((b.getObjVal? "total_ns").toOption >>= numOf).getD 0
+        ((a.getObjVal? "total").toOption >>= numOf).getD 0 > ((b.getObjVal? "total").toOption >>= numOf).getD 0
       let trimTop (j : Json) : Json :=
         let ts := arr j "top"
         if ts.isEmpty then j
@@ -545,7 +557,7 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
     else []
   let data := Json.mkObj ([("project", Json.str project), ("title", Json.str (o.title.getD s!"leanprof · {project}")),
     ("threshold", toJson o.threshold), ("min_ms", toJson o.minMs),
-    ("reports", Json.arr reports), ("sources", ← sources positions o.context)] ++ siteField)
+    ("reports", Json.arr reports), ("incomparable", Json.arr incomparable), ("sources", ← sources positions o.context)] ++ siteField)
   let page := LeanprofHtml.page (o.title.getD s!"leanprof: {project}") data.compress
   if let some sd := o.site then
     let outHtml := (sd : FilePath) / "index.html"

@@ -9,8 +9,8 @@ otherwise install the command (`sh scripts/install.sh`) and use
 | command | does |
 |---|---|
 | (none) `[-- ARGS]`, or `EXE [-- ARGS]` | in a Lake project: pick the workload (the one `lean_exe`; else the test driver when it is an executable; else compile time of the libraries, as `elab --project --compact`; several executables are listed, never chosen between), profile it the cheapest way (`sample` when samply can sample, else `stat`), print the top findings and the `run`/`explain`/`fix` commands that go deeper. `EXE` names one of the project's executables. Exit 2 when it lists executables instead |
-| `run [--auto \| --auto-all] [--time-tiny] [--retime] [--allocs] [--counters] [--frees] [--core] [--all-copies] [--no-deps] [--trace F] [--json F \| --out F] [--keep] [--cwd DIR] EXE [-- ARGS]` | build with probes (dependencies included, unless `--no-deps`; their normal build is put back afterwards), run, report, clean up; `--core` also probes Lean's own libraries; `--all-copies` lists copies of constants and tiny values row by row; `--cwd` runs EXE in DIR; `--retime` runs a second time with the `profile!` scopes the first run found too small to time compiled out (their calls and estimates under `compiled_out`) |
-| `stat [--auto \| --auto-all] [--no-allocs] [--no-frees] [--no-deps] [--trace F] [--json F \| --out F] [--keep] [--cwd DIR] EXE [-- ARGS]` | one-screen summary: time, CPU, peak memory, allocations, copies, frees, tasks, top scopes ([memory](memory.md)) |
+| `run [--auto \| --auto-all] [--time-tiny] [--retime] [--allocs] [--counters] [--frees] [--core] [--all-copies] [--no-deps] [--trace F] [--json F \| --out F] [--cwd DIR] EXE [-- ARGS]` | build with probes (dependencies included, unless `--no-deps`) in leanprof's own build tree, `.lake/leanprof/build` (the project's builds are only read), run, report; `--core` also probes Lean's own libraries; `--all-copies` lists copies of constants and tiny values row by row; `--cwd` runs EXE in DIR; `--retime` runs a second time with the `profile!` scopes the first run found too small to time compiled out (their calls and estimates under `compiled_out`) |
+| `stat [--auto \| --auto-all] [--no-allocs] [--no-frees] [--no-deps] [--trace F] [--json F \| --out F] [--cwd DIR] EXE [-- ARGS]` | one-screen summary: time, CPU, peak memory, allocations, copies, frees, tasks, top scopes ([memory](memory.md)) |
 | `sample [--rate HZ] [--top N] [--out F] [--json F] [--cwd DIR] EXE [-- ARGS]` | sample with samply (`--out`: samply's profile), report per Lean declaration (`--json`: a copy of the report); exits with the program's exit code. `EXE` is a target of the project, or a path to any program (`~/.elan/toolchains/…/bin/lean`): Lean code in Lean's shared libraries gets Lean names, and Lean's own declarations positions in the toolchain's sources |
 | `elab [--heartbeats] [--compact \| --two-pass [N]] [--why] [--max-heartbeats N] [--project [--all-files] \| --module-glob G] [--jobs N] [--counts] [--threshold N] [--firefox F] [--no-defs] [--top N] [--out F] [--since-last [--keep-base]] [FILE.lean…]` | compile cost per file, declaration, tactic line and operation, type-class synthesis flame tree (`tc_tree`), and the definitions behind it ([compile time](compile-time.md)); `--two-pass [N]`: fast compact ranking pass first, then full trace on the top N files; `--all-files`: every `.lean` file in the repo; `--firefox F`: Firefox Profiler JSON export; `--why`: causes and suggestions; `--max-heartbeats N`: CI heartbeat budget |
 | `build-memory [--mem-limit SIZE] [--max-memory SIZE] [--jobs N] [--clean] [--no-imports] [--decls N] [--top N] [--out F] [--trace F] [--dot F] [--no-sample] [--log F] [FILE.lean…] [-- TARGETS…]` | peak memory and build timing of each module's `lean` in a real `lake build` (resident set, private memory, imports apart), build critical path, per-module slack and rebuild impact, simulated `-j` parallel scaling, worst-case and DAG-aware safe jobs under a limit, `--trace F` (Perfetto timeline) and `--dot F` (transitively-reduced DOT graph), CI budget (`--max-memory`), and memory per command of a serial run ([memory of compilation](compile-time.md#memory-of-compilation)) |
@@ -28,7 +28,7 @@ otherwise install the command (`sh scripts/install.sh`) and use
 | `top [--interval MS] [--rows N] [--frames N] [--plain] [--flight DIR] [--slow-ms MS] [run options] EXE [-- ARGS] \| --attach F \| --pid PID` | live view of a running program, refreshed like `top` ([live](live.md)) |
 | `dump [--timeout S] PID` | Perfetto trace of a running program's last seconds (flight recorder) |
 | `mcp` | Model Context Protocol server on stdio for AI agents ([live](live.md#mcp-server)) |
-| `doctor [--json]` | check the tools and project setup leanprof needs, and that copy detection works with this Lean ([self-check](how-it-works.md#self-check-is-copy-detection-working)); `--json` reports it for agents: the Lean version and whether it is supported, the project's executables, libraries and test driver, which modes work (run, stat, measure, sample, elab and whether its driver is built, `--auto`, `--core`) and why not, samply and perf, and each setup failure with its error code and fix |
+| `doctor [--json]` | check the tools and project setup leanprof needs, and that copy detection works with this Lean ([self-check](how-it-works.md#self-check-is-copy-detection-working)); put back what an interrupted run of a leanprof before 0.2.0 set aside, where that replaces and deletes nothing in a build (and report every other place), and say how large leanprof's own build tree is ([dependencies](how-it-works.md#dependencies-are-rebuilt-in-leanprofs-own-build-tree)); `--json` reports it for agents: the Lean version and whether it is supported, the project's executables, libraries and test driver, which modes work (run, stat, measure, sample, elab and whether its driver is built, `--auto`, `--core`) and why not, samply and perf, and each setup failure with its error code and fix |
 
 Reports go to `.lake/leanprof/`: `report.json` (run, stat, sample and
 measure), `elab.json`, `measure.json`, samply's profile `EXE.json`, and the
@@ -58,7 +58,7 @@ For programs that link leanprof:
 | `LEANPROF_TIME_ALL=1` | time every call of scopes too small to time (by default timed on one call in about 64, and counted on all) |
 | `LEANPROF_AUTO_TINY=1` | what `--time-tiny` sets: `--auto` also instruments functions too small to time |
 | `LEANPROF_CLOCK=monotonic` | on Linux, time with `clock_gettime(CLOCK_MONOTONIC)` instead of the CPU's counter (TSC or `CNTVCT_EL0`) |
-| `LEANPROF_ILEAN_DIR=dir` | where to find `.ilean` files for positions |
+| `LEANPROF_ILEAN_DIR=dir` | where to find `.ilean` files for positions (default: the ones leanprof built with the program, which `run` and the commands that build pass in `LEANPROF_ILEAN_DIRS`, else `.lake/build/lib/lean` and each dependency's) |
 | `LEANPROF_STAT=1` | write the report even when nothing was recorded (set by `stat`) |
 | `LEANPROF_LIVE=path` / `1` | rewrite a live snapshot every 250 ms (`1`: `$TMPDIR/leanprof-<pid>.live.json`) ([live](live.md)) |
 | `LEANPROF_LIVE_MS=ms` | snapshot interval (default 250, at least 10) |
@@ -255,19 +255,31 @@ Sampled reports add `"sampled": true`, `exe`, `exit_code`, `runtime`
 (the Lean runtime's self time by category: `category`, `self_ns`) and, for
 the project's own functions, `own_ns` (their self time plus that of code
 outside the project they called directly) and `own_top` (that code's three
-costliest functions: `name`, `ns`). Compile reports from `elab` have
+costliest functions: `name`, `ns`). Compile reports from `elab`
+(`elab.json`, version 4, schema `leanprof.elab` version 2) have
 `"elab": true`, `"project"` (true with `--project`), `"unit": "ns"` or
-`"heartbeats"`, `threshold`, `timing` (`build_ns`, `profile_ns`,
-`report_ns`, `jobs`) and arrays:
+`"heartbeats"`, `total` (the sum of the files' `total`), `sequential`
+(true with times when every file's declarations were elaborated one at a
+time, so each time is the declaration's own work; false with heartbeats,
+and when a file was elaborated in parallel all the same: `times_missing`
+lists those files by reason), `threshold`,
+`timing` (`build_ns`, `profile_ns`, `report_ns`, `jobs`) and arrays. Every
+cost below (`total`, `elab`, `kernel`, `compile`, `lint`, `amount`) is in
+`unit`: nanoseconds, or heartbeats with `--heartbeats`. A field named `*_ns`
+is always nanoseconds.
 
 - `scopes`, per line: `name`, `pos`, `key` (`file declaration`, what
-  `compare` matches), `total_ns`, `elab_ns`, `kernel_ns`, `compile_ns`,
-  `lint_ns`, `top` operations (`amount`, `op`) and `unfolded`: the
-  definitions behind the line's work (`name`, `kind`: `unfold`, `whnf`,
-  `instance` or `simp`, `amount`, `count`, `sites`, `where`, `path`);
-- `files`: `file`, `module`, `key` (`module M`), `total_ns`, `elab_ns`,
-  `kernel_ns`, `compile_ns`, `lint_ns`, `wall_ns` (the `lean` process,
-  imports included), `errors`;
+  `compare` matches), `total`, `elab`, `kernel`, `compile`, `lint`, `top`
+  operations (`amount`, `op`) and `unfolded`: the definitions behind the
+  line's work (`name`, `kind`: `unfold`, `whnf`, `instance` or `simp`,
+  `amount`, `count`, `sites`, `where`, `path`);
+- `files`: `file`, `module`, `key` (`module M`), `total`, `elab`, `kernel`,
+  `compile`, `lint`, `wall_ns` (the `lean` process, imports included, in
+  nanoseconds in either unit), `errors`, `counts` (with `--counts`: this
+  file's counts are in the report), `counts_missing` (why not, or ""),
+  `sequential` (times: its declarations were elaborated one at a time) and
+  `times_missing` (why not, or "": then none of its declarations is in the
+  report);
 - `tactics`: `pos`, `tactic`, `amount`, `count`;
 - `repeated`: `class`, `op`, `count`, `total`, `first_at`;
 - `constants`: as in `unfolded`, plus `module` and the exact counts
@@ -275,7 +287,16 @@ costliest functions: `name`, `ns`). Compile reports from `elab` have
   `simp_failed` when nonzero.
 
 Compile reports also have `kinds`: self cost per operation kind (`class`,
-`total`), for `leanprof html`.
+`total`), for `leanprof html`, `counts` (`--counts` given, in a mode that
+records them) and `counts_missing`: for counts asked for and not recorded,
+each reason once (`reason`) with its `files`.
+
+Version 3 of `elab.json` named the costs `total_ns`, `elab_ns`, `kernel_ns`,
+`compile_ns`, `lint_ns` and the report's total `wall_ns`, even when they
+held heartbeats. leanprof still reads version 3 (every command, the HTML
+report, the MCP server and `#leanprof`), renaming them as it loads; it
+refuses a version below 3, saying to profile again, and a version above 4,
+saying to update leanprof.
 
 ## Build memory report
 
@@ -343,7 +364,11 @@ the file (`FILE.lean.base.json`), writes the difference to
 base, unless `--keep-base` or the file has errors. The format (version 1):
 
 - `kind` (`elab`), `unit` (`heartbeats` or `ns`), `comparable` (false when
-  the two reports were made in different units), `first` (true when there
+  the two reports were measured differently: in different units, or times
+  made with Lean's parallel elaboration and one declaration at a time, as
+  reports of v0.1.0 and of this version are), `reason` (why not, or
+  `""`), `measured` (`base` and `new`: `heartbeats`, `time, one declaration
+  at a time` or `time, declarations in parallel`), `first` (true when there
   was no base: nothing is compared);
 - `decls`: the declarations whose cost changed by more than 1,000
   heartbeats (time: by more than 10% and 1 ms, `compare`'s default
