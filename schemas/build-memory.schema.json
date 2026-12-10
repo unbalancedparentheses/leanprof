@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/build-memory.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/build-memory.schema.json",
   "title": "leanprof build-memory report",
   "description": "The peak memory of each module's `lean` process in a real `lake build` (`leanprof build-memory`); docs/guide/reference.md#build-memory-report.",
   "type": "object",

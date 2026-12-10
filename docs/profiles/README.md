@@ -17,7 +17,7 @@ repeat (see [compile time](../guide/compile-time.md#heartbeats-exact-compile-cos
 | Mathlib `v4.35.0`, 40 slowest modules | [mathlib-v4.35.0-slowest-40](mathlib-v4.35.0-slowest-40/index.html) (6.5 MiB) | [elab.json.gz](mathlib-v4.35.0-slowest-40/elab.json.gz) (3.2 MiB) | single offline HTML of the 40 modules with the most CPU instructions in Radar ([list](mathlib-v4.35.0-slowest-40/modules.txt)): 16.1 G heartbeats, 7,234 declarations and commands, 20,000 ranges |
 
 On the website the pages are at
-`https://unbalancedparentheses.github.io/leanprof/docs/profiles/<name>/index.html`;
+`https://lambdaclass.github.io/leanprof/docs/profiles/<name>/index.html`;
 on GitHub, download the `.html` file and open it (it needs no network).
 
 ## How they were made

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/explain.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/explain.schema.json",
   "title": "leanprof explain findings",
   "description": "Why each of the costliest copy sites copied, ranked (`leanprof explain --json`). `sites` copy sites in the report, `shown` of them explained (`--top`), `tiny_sites` left out for copying only empty or tiny values (`--all`).",
   "type": "object",

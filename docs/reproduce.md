@@ -4,7 +4,7 @@ Every headline number in the [README](../README.md) that comes from a
 measurement can be checked with one command from a clean clone:
 
 ```
-git clone https://github.com/unbalancedparentheses/leanprof && cd leanprof
+git clone https://github.com/lambdaclass/leanprof && cd leanprof
 scripts/reproduce.sh list          # the claims
 scripts/reproduce.sh copybug       # one claim
 scripts/reproduce.sh exact         # every cheap exact claim (what CI runs)

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/static.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/static.schema.json",
   "title": "leanprof static copies",
   "description": "Likely copies of shared arrays and strings found in the compiler's IR without running anything (`leanprof explain --static --json`, .lake/leanprof/static.json); with a run report, what the run said about each (`runtime.status`).",
   "type": "object",

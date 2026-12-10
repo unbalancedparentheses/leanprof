@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 PREFIX = "/leanprof/"  # where GitHub Pages serves the site
-REPO = "https://github.com/unbalancedparentheses/leanprof/"
+REPO = "https://github.com/lambdaclass/leanprof/"
 
 
 class Page(HTMLParser):

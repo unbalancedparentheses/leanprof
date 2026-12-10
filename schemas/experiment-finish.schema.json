@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/experiment-finish.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/experiment-finish.schema.json",
   "title": "leanprof experiment finish result",
   "description": "The end of an experiment (`leanprof experiment finish`, finish.json).",
   "type": "object",

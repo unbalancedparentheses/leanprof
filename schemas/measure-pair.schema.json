@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/measure-pair.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/measure-pair.schema.json",
   "title": "leanprof measure-pair session",
   "description": "Two plain binaries timed in alternating AB/BA order (`leanprof measure-pair`), for `judge`.",
   "type": "object",

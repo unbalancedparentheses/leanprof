@@ -116,11 +116,11 @@ macro "@[profile] " "partial " "def " id:declId sig:optDeclSig ":=" body:term : 
 macro "@[profile " lbl:str "] " "def " id:declId sig:optDeclSig ":=" body:term : command =>
   `(def $id $sig := profile! $lbl $body)
 
-macro "profiled " "def " id:declId sig:optDeclSig ":=" body:term : command => do
+scoped macro "profiled " "def " id:declId sig:optDeclSig ":=" body:term : command => do
   let name := id.raw[0].getId.toString
   `(def $id $sig := profile! $(Syntax.mkStrLit name) $body)
 
-macro "profiled " "partial " "def " id:declId sig:optDeclSig ":=" body:term : command => do
+scoped macro "profiled " "partial " "def " id:declId sig:optDeclSig ":=" body:term : command => do
   let name := id.raw[0].getId.toString
   `(partial def $id $sig := profile! $(Syntax.mkStrLit name) $body)
 

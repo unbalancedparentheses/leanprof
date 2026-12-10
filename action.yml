@@ -2,7 +2,7 @@ name: leanprof
 description: >-
   Profile a Lean 4 project on a pull request's base and head commits and comment
   the changes in copies, allocations, calls, compile heartbeats and time.
-author: unbalancedparentheses
+author: lambdaclass
 branding:
   icon: activity
   color: blue

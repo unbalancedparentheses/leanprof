@@ -1407,7 +1407,7 @@ function selectTab(hash) {
   if (location.hash.slice(1).split("~")[0] !== t.id) history.replaceState(null, "", "#" + t.id);
 }
 for (const t of tabs) nav.append(h("button", { "data-id": t.id, onclick: () => selectTab(t.id) }, t.label, t.count != null ? h("span", { class: "n" }, fN(t.count)) : null));
-const foot = h("footer", null, "Made by leanprof html (github.com/unbalancedparentheses/leanprof) from " + D.reports.length + " report" + (D.reports.length === 1 ? "" : "s") +
+const foot = h("footer", null, "Made by leanprof html (github.com/lambdaclass/leanprof) from " + D.reports.length + " report" + (D.reports.length === 1 ? "" : "s") +
   " in " + D.project + ". Source lines were read when the page was made and may have changed since.");
 app.replaceChildren(head, verdict || "", tiles, nav, mainEl, foot, drawer, tip);
 if (!tabs.length) mainEl.append(h("div", { class: "empty" }, "These reports contain nothing to show."));

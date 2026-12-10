@@ -147,7 +147,7 @@ jobs:
         with:
           fetch-depth: 0               # base and head without fetching again
           persist-credentials: false   # the pull request's code runs in this job
-      - uses: unbalancedparentheses/leanprof@main   # or a release tag
+      - uses: lambdaclass/leanprof@main   # or a release tag
         with:
           executable: myapp              # a lean_exe target
           args: bench-input --size 1000

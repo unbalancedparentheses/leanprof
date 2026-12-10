@@ -5,7 +5,7 @@
 ## Summary
 
 Profilers for compiled Lean programs can observe most runtime events from
-outside: [leanprof](https://github.com/unbalancedparentheses/leanprof)
+outside: [leanprof](https://github.com/lambdaclass/leanprof)
 compiles a program's generated C with `-Dlean_array_push=leanprof_array_push`
 (and similar) to route copies of non-exclusive values, allocations, task
 spawns and blocking waits through its own shims. This needs no change to

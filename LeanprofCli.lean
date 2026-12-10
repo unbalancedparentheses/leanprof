@@ -265,7 +265,7 @@ def summary : String → String
   | _ => ""
 
 def usage : String :=
-  "leanprof: profiler for Lean 4 programs (https://github.com/unbalancedparentheses/leanprof)\n\n" ++
+  "leanprof: profiler for Lean 4 programs (https://github.com/lambdaclass/leanprof)\n\n" ++
   "usage: leanprof COMMAND [OPTIONS]   (or `lake exe leanprof` in a project that depends on it)\n" ++
   "In a Lake project, `leanprof` alone (or `leanprof EXE -- ARGS`) finds what to profile, profiles it and says what next.\n\n" ++
   String.join (commands.map fun (c, _, _) => s!"  {c.pushn ' ' (14 - c.length)}{summary c}\n") ++
@@ -353,7 +353,7 @@ def samplyInstallCmd : IO String := do
   let pre := match home with
     | some h => if h.isEmpty || h == def_ then "" else s!"LEANPROF_HOME={h} "
     | none => ""
-  return s!"curl -sSfL https://raw.githubusercontent.com/unbalancedparentheses/leanprof/main/scripts/install.sh | {pre}sh -s -- --samply-only"
+  return s!"curl -sSfL https://raw.githubusercontent.com/lambdaclass/leanprof/main/scripts/install.sh | {pre}sh -s -- --samply-only"
 
 /-- Why `leanprof sample` cannot sample on this machine, if it cannot: on
 Linux, perf events must be open to users. -/

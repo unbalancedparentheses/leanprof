@@ -292,7 +292,7 @@ work before this release is under "Development before 0.1.0" below.
 
 ### Install and first run
 
-- One command: `curl -sSfL https://raw.githubusercontent.com/unbalancedparentheses/leanprof/main/scripts/install.sh | sh`
+- One command: `curl -sSfL https://raw.githubusercontent.com/lambdaclass/leanprof/main/scripts/install.sh | sh`
   installs the prebuilt command for macOS arm64 or x86-64 and Linux x86-64
   or arm64 from the latest release (checked against `SHA256SUMS`), offers
   to fetch samply for sampling (`--samply`, `--no-samply`), or builds from source
@@ -306,7 +306,7 @@ work before this release is under "Development before 0.1.0" below.
   `leanprof help [COMMAND]`.
 - Release archives for the four platforms and the VS Code extension as a
   `.vsix`; use as a library with
-  `require leanprof from git "https://github.com/unbalancedparentheses/leanprof" @ "v0.1.0"`.
+  `require leanprof from git "https://github.com/lambdaclass/leanprof" @ "v0.1.0"`.
 
 ### Any Lake project, unchanged
 

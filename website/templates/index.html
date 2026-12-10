@@ -3,7 +3,7 @@
     <h1>One stray reference, and <code>arr.push</code> copies the whole array.</h1>
     <div class="opening">{{opening}}</div>
     <p class="cta"><a class="button" href="docs/guide/getting-started.html">Get started</a>
-    <a href="https://github.com/unbalancedparentheses/leanprof">Source on GitHub</a></p>
+    <a href="https://github.com/lambdaclass/leanprof">Source on GitHub</a></p>
   </div>
 
   <div class="evidence">
@@ -19,7 +19,7 @@
       <figcaption>Why the value was shared, from the compiler's own output, and the fix.</figcaption>
       <pre class="code terminal"><code>{{explain}}</code></pre>
     </figure>
-    <p class="note">Unedited output of leanprof on <a href="https://github.com/unbalancedparentheses/leanprof/blob/main/Examples/CopyBug.lean">Examples/CopyBug.lean</a> from this repository. A normal profiler would show <code>buildWithHistory</code> as slow; only leanprof shows that 98% of its time is copying.</p>
+    <p class="note">Unedited output of leanprof on <a href="https://github.com/lambdaclass/leanprof/blob/main/Examples/CopyBug.lean">Examples/CopyBug.lean</a> from this repository. A normal profiler would show <code>buildWithHistory</code> as slow; only leanprof shows that 98% of its time is copying.</p>
   </div>
 </section>
 
@@ -34,7 +34,7 @@
   <p>No changes to your project and no dependency: leanprof builds its runtime for your Lean version (4.34 and later) and puts your normal build back afterwards.</p>
   <ol class="steps">
     <li><p>Install the command.</p>
-<pre class="code"><code><span class="gp">$ </span>git clone https://github.com/unbalancedparentheses/leanprof <span class="o">&amp;&amp;</span> sh leanprof/scripts/install.sh</code></pre></li>
+<pre class="code"><code><span class="gp">$ </span>git clone https://github.com/lambdaclass/leanprof <span class="o">&amp;&amp;</span> sh leanprof/scripts/install.sh</code></pre></li>
     <li><p>In your Lake project, run an executable with its arguments.</p>
 <pre class="code"><code><span class="gp">$ </span>leanprof run myapp -- args</code></pre></li>
     <li><p>Ask why each copy happened.</p>

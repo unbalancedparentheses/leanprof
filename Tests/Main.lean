@@ -46,6 +46,7 @@ def fib : Nat → Nat
 
 @[profile "test.custom_attr"] def customProfiledWork (n : Nat) : Nat := n + 7
 
+open scoped Leanprof in
 profiled def profiledDefWork (n : Nat) : Nat := n * 2
 
 /-- A pure scope around a loop whose result is taken apart (a structure

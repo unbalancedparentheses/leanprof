@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/fix.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/fix.schema.json",
   "title": "leanprof fix result",
   "description": "What `leanprof fix` did (.lake/leanprof/fix/result.json, printed by --json). `status`: kept, discarded, dry_run, no_findings, no_mechanical_fix or error; a kept or discarded fix has a verdict and outcome, and `tried` lists each alternative with its own outcome.",
   "type": "object",

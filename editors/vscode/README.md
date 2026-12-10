@@ -1,6 +1,6 @@
 # leanprof for VS Code
 
-Runs [leanprof](https://github.com/unbalancedparentheses/leanprof), the
+Runs [leanprof](https://github.com/lambdaclass/leanprof), the
 profiler for Lean 4, from the command palette and shows its reports in the
 editor. Everything is done by the `leanprof` command; the extension starts
 it in the project of the open file and displays what it writes.
@@ -29,7 +29,7 @@ The `leanprof` command, Lean through elan, and for Sample… samply. One
 command installs leanprof:
 
 ```
-curl -sSfL https://raw.githubusercontent.com/unbalancedparentheses/leanprof/main/scripts/install.sh | sh
+curl -sSfL https://raw.githubusercontent.com/lambdaclass/leanprof/main/scripts/install.sh | sh
 ```
 
 If `leanprof` is not on the `PATH` VS Code sees, set **leanprof.path** to
@@ -56,13 +56,13 @@ Each command takes its target as an argument, to skip the questions:
 ## Install
 
 The extension is not on the Marketplace. Each
-[release](https://github.com/unbalancedparentheses/leanprof/releases) has a
+[release](https://github.com/lambdaclass/leanprof/releases) has a
 `.vsix`:
 
 ```
 code --install-extension leanprof-0.1.0.vsix
 ```
 
-More in [the guide](https://github.com/unbalancedparentheses/leanprof/blob/main/docs/guide/vscode.md).
+More in [the guide](https://github.com/lambdaclass/leanprof/blob/main/docs/guide/vscode.md).
 Inline hints (`#leanprof`) work without this extension, through the Lean
 extension's language server.

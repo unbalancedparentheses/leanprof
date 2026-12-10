@@ -27,7 +27,7 @@ from pygments.util import ClassNotFound
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "website"
-REPO = "https://github.com/unbalancedparentheses/leanprof"
+REPO = "https://github.com/lambdaclass/leanprof"
 BLOB = REPO + "/blob/main/"
 TREE = REPO + "/tree/main/"
 
