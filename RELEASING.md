@@ -17,7 +17,10 @@ Code extension, and creates a GitHub release with both archives, the
 v0.1.0 is the only release, and it predates `leanprof build-memory`: the
 README documents the command, but the binary `scripts/install.sh` fetches by
 default does not have it (only `install.sh --source` does; issue #6). Cut
-0.2.0 soon; until then the latest release lags the documented commands.
+0.2.0 soon; until then the latest release lags the documented commands, and
+`install.sh` says so when it installs it (it compares the release's
+`leanprof help` with the commands it lists as documented, `documented=` in
+the script, which `scripts/install-check.py` keeps equal to this revision's).
 It must include:
 
 - `build-memory` (`leanprof build-memory`, and the driver's `--memory` mode

@@ -228,6 +228,8 @@ jobs:
         run: python3 scripts/counts-check.py .lake/build/bin/leanprof
       - name: elab times each declaration's own work (no wait for a worker thread)
         run: python3 scripts/elab-time-check.py .lake/build/bin/leanprof
+      - name: The installer warns when the release it fetches is older than the documentation
+        run: python3 scripts/install-check.py .lake/build/bin/leanprof
       - name: Autoresearch demo (measure and judge)
         run: sh research/demo/run.sh
       - name: leanprof fix end to end (KEEP, DISCARD, refusals, hooks, TERM, dry run, dirty tree)

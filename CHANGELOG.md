@@ -9,10 +9,14 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
 ### Fixes from profiling a large project (Lean 4.34.1, 335 files, one dependency)
 
 - The v0.1.0 release binary, which `scripts/install.sh` fetches by default,
-  has no `build-memory`, which the README documents (#6). Not fixed by a
-  commit: the next release (0.2.0) must include it, with the fixes below
-  and their schema changes; [RELEASING.md](RELEASING.md) lists what that
-  release must contain and check.
+  has no `build-memory`, which the README documents (#6). The next release
+  (0.2.0) must include it, with the fixes below and their schema changes;
+  [RELEASING.md](RELEASING.md) lists what that release must contain and
+  check. Until then the installer says so: it knows the commands the
+  documentation describes (those of `leanprof help` at its revision) and,
+  when the release it installed lacks any, names them and gives the command
+  that builds from source (`--source`). New `scripts/install-check.py` (in
+  CI) installs release archives made like v0.1.0 and like this revision.
 
 - `run`, `stat` and `measure` left a dependency's objects instrumented, and
   the next plain `lake build` failed to link (`undefined symbol:
