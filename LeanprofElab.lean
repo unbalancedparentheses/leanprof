@@ -934,6 +934,15 @@ structure Opts where
   heartbeats) and exit 1 if there is one. -/
   maxHeartbeats : Option Nat := none
 
+/-- Elaborate one declaration at a time (`Elab.async` off): with times (not heartbeats). Lean
+elaborates proofs on worker threads, and a trace node's time is wall time: a declaration's
+then includes the time it waited for a thread and shared the CPU with others (a file of 20
+`decide +kernel` theorems showed each at the file's whole 38 s; issue #5). Sequential, each
+time is the declaration's own work; a file takes as long as the sum of its declarations.
+Heartbeats count allocations per thread, which waiting does not change: they keep Lean's
+parallel elaboration. -/
+def Opts.sequential (o : Opts) : Bool := !o.heartbeats
+
 def Opts.thresholdValue (o : Opts) : Nat :=
   o.threshold.getD (if o.heartbeats then 10000 else 1)
 
@@ -946,11 +955,13 @@ def traceArgs (o : Opts) : Array String := Id.run do
   let mut args := #["--json", "-Dtrace.profiler=true", s!"-Dtrace.profiler.threshold={o.thresholdValue}",
     "-Dpp.oneline=true"]
   if o.heartbeats then args := args.push "-Dtrace.profiler.useHeartbeats=true"
+  -- times: one declaration at a time, so that each is its own work (`Opts.sequential`)
+  if o.sequential then args := args.push "-DElab.async=false"
   if o.defs then
     args := args ++ #["-Dweak.trace.Meta.isDefEq.delta.unfoldLeft=true",
       "-Dweak.trace.Meta.isDefEq.delta.unfoldRight=true", "-Dweak.trace.Meta.isDefEq.delta.unfoldLeftRight=true",
       "-Dweak.trace.Meta.Tactic.simp.rewrite=true", "-Dpp.fullNames=true"]
-    -- (`warningAsError`: see `countingSetup`)
+    -- (`warningAsError`: see `setupOverrides`)
     if o.diagnostics then args := args ++ #["-Ddiagnostics=true", "-Ddiagnostics.threshold=0", "-DwarningAsError=false"]
   -- (no `tactic.simp.trace` here: set for the whole file it stops Lean at a `simp` with an
   -- antiquotation; the driver sets it per call)
@@ -961,6 +972,7 @@ def traceArgs (o : Opts) : Array String := Id.run do
 def driverArgs (o : Opts) : Array String := Id.run do
   let mut args := #["--threshold", toString o.thresholdValue]
   if o.heartbeats then args := args.push "--heartbeats"
+  if o.sequential then args := args.push "--sequential"
   if o.compact then args := args.push "--compact"
   else if o.defs then
     args := args.push "--defs"
@@ -1086,17 +1098,25 @@ def setupFile (file module : String) (reuse : Bool := false) : IO (Option FilePa
   if reuse then IO.FS.writeFile keyFile key
   return some saved
 
-/-- For `lean` counting (`--counts`), `setup` with the counters on and the package's
-`warningAsError` off: a setup file's options override `lean -D...`, and the counters are
-extra messages, so a warning they bring out must not become an error (which would make the
-file be profiled again without them; issue #4). The driver sets the same itself. Written
-under `.lake/leanprof/setup`, next to the setups `setupFile` saves. -/
-def countingSetup (setup : FilePath) (module : String) : IO FilePath := do
+/-- The options a profile must set over the package's, for `lean`: a setup file's options
+override `lean -D...`. The driver sets the same itself, after reading the setup.
+
+* `--counts`: the counters on, and the package's `warningAsError` off: the counters are extra
+  messages, so a warning they bring out must not become an error (which would make the file
+  be profiled again without them; issue #4);
+* times: `Elab.async` off (`Opts.sequential`). -/
+def setupOverrides (o : Opts) : List (String × Json) :=
+  (if o.defs && o.diagnostics then
+    [("diagnostics", Json.bool true), ("diagnostics.threshold", toJson (0 : Nat)), ("warningAsError", Json.bool false)]
+  else []) ++
+  (if o.sequential then [("Elab.async", Json.bool false)] else [])
+
+/-- `setup` with `setupOverrides`, for `lean`; written under `.lake/leanprof/setup`, next to
+the setups `setupFile` saves. -/
+def profileSetup (setup : FilePath) (module : String) (overrides : List (String × Json)) : IO FilePath := do
   let j ← IO.ofExcept (Json.parse (← IO.FS.readFile setup))
-  let opts := (j.getObjVal? "options").toOption.getD (Json.mkObj [])
-  let opts := ((opts.setObjVal! "diagnostics" (Json.bool true)).setObjVal! "diagnostics.threshold" (toJson (0 : Nat)))
-    |>.setObjVal! "warningAsError" (Json.bool false)
-  let out : FilePath := ".lake" / "leanprof" / "setup" / (module ++ ".counting.setup.json")
+  let opts := overrides.foldl (fun x (k, v) => x.setObjVal! k v) ((j.getObjVal? "options").toOption.getD (Json.mkObj []))
+  let out : FilePath := ".lake" / "leanprof" / "setup" / (module ++ ".leanprof.setup.json")
   IO.FS.createDirAll (".lake" / "leanprof" / "setup")
   IO.FS.writeFile out (j.setObjVal! "options" opts).compress
   return out
@@ -1113,7 +1133,7 @@ partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Ac
   -- the driver when it can (exact ranges), else `lean`, with the same options
   let exact := o.driver && !le.driver.isEmpty
   let setup ← match setup with
-    | some s => if !exact && o.defs && o.diagnostics then some <$> countingSetup s module else pure (some s)
+    | some s => if !exact && !(setupOverrides o).isEmpty then some <$> profileSetup s module (setupOverrides o) else pure (some s)
     | none => pure none
   let setupArgs := match setup with | some s => #["--setup", s.toString] | none => #[]
   let t0 ← IO.monoNanosNow
@@ -1650,7 +1670,7 @@ def main (argv : List String) : IO UInt32 := do
     c.kind != "whnf" || ((locOf s).map (·.unfoldable)).getD false || c.diag.contains "unfolds"
   let consts := (acc.consts.toArray.filter fun (s, c) => keep s c && (c.cost > 0 || !c.diag.isEmpty))
   let sites (s : String) : Nat := ((acc.consts.get? s).map (·.sites.size)).getD 0
-  IO.println s!"\nleanprof elab: {files.size} {if files.size == 1 then "file" else "files"}, {fmtAmt grand} {if hb then "(heartbeats, exact)" else "compile time"}"
+  IO.println s!"\nleanprof elab: {files.size} {if files.size == 1 then "file" else "files"}, {fmtAmt grand} {if hb then "(heartbeats, exact)" else "compile time (the wall time of each declaration's own work: elaborated one at a time)"}"
   IO.println s!"  (operations under {if hb then s!"{groupDigits o.thresholdValue} heartbeats" else s!"{o.thresholdValue} ms"} count in the operation around them; --threshold N to change)"
   IO.println "\n  where compile time went (self, by operation kind)"
   for (cls, x) in ((acc.byClass.toArray.qsort (fun a b => a.2 > b.2 || (a.2 == b.2 && a.1 < b.1))).toList.take o.top) do
@@ -1843,7 +1863,8 @@ def main (argv : List String) : IO UInt32 := do
   let prov ← Leanprof.Contract.provenance (← Leanprof.Contract.workload "" (if o.project then #[] else o.files))
     (Json.mkObj [("mode", Json.str "elab"), ("heartbeats", Json.bool o.heartbeats), ("project", Json.bool o.project),
       ("globs", toJson o.globs), ("counts", Json.bool o.diagnostics), ("defs", Json.bool o.defs),
-      ("threshold", toJson o.thresholdValue), ("driver", Json.bool !le.driver.isEmpty), ("compact", Json.bool o.compact)])
+      ("threshold", toJson o.thresholdValue), ("driver", Json.bool !le.driver.isEmpty), ("compact", Json.bool o.compact),
+      ("sequential", Json.bool o.sequential)])
   let report :=
     (Json.mkObj [("version", toJson Leanprof.Contract.elabReportVersion),
       ("schema", Leanprof.Contract.schema "elab" Leanprof.Contract.elabSchemaVersion), ("provenance", prov),
@@ -1864,6 +1885,9 @@ def main (argv : List String) : IO UInt32 := do
           ("kind", Json.str (if c.tactic then "tactic" else "term")), ("syntax", Json.str c.src.kind),
           ("text", Json.str c.src.text), ("amount", toJson c.total), ("count", toJson c.count)])),
       ("threshold", toJson o.thresholdValue), ("counts", Json.bool (o.defs && o.diagnostics)),
+      -- times: declarations elaborated one at a time, so each time is the declaration's own
+      -- work (no wait for a worker thread); heartbeats: Lean's parallel elaboration
+      ("sequential", Json.bool o.sequential),
       -- `--counts` asked for and not recorded: why (each reason once, with its files)
       ("counts_missing", Json.arr (missing.map fun (why, fs) => Json.mkObj [("reason", Json.str why), ("files", toJson fs)])),
       -- `--why`: Lean's `simp only` list for each `simp` call

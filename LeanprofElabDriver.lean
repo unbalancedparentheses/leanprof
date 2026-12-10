@@ -343,6 +343,10 @@ structure Args where
   defs : Bool := false
   counts : Bool := false
   why : Bool := false
+  /-- `--sequential`: elaborate one declaration at a time (`Elab.async` off), so that each
+  one's wall time is its own work, not the time it waited for a worker thread or shared
+  one with others (`leanprof elab` without `--heartbeats`) -/
+  sequential : Bool := false
   setup : Option String := none
   file : String := ""
 
@@ -353,6 +357,7 @@ partial def parseArgs (a : Args) : List String → Except String Args
   | "--defs" :: r => parseArgs { a with defs := true } r
   | "--counts" :: r => parseArgs { a with counts := true } r
   | "--why" :: r => parseArgs { a with why := true } r
+  | "--sequential" :: r => parseArgs { a with sequential := true } r
   | "--threshold" :: v :: r => parseArgs { a with threshold := v.toNat! } r
   | "--setup" :: f :: r => parseArgs { a with setup := some f } r
   | f :: r => if f.startsWith "--" then .error s!"unknown option {f}" else parseArgs { a with file := f } r
@@ -519,7 +524,7 @@ def run (a : Args) : IO UInt32 := do
   let counting := !a.compact && a.defs && a.counts
   if counting then
     opts := opts.setBool `diagnostics true |>.set `diagnostics.threshold (0 : Nat) |>.setBool `warningAsError false
-  opts := Elab.async.setIfNotSet opts true
+  opts := if a.sequential then Elab.async.set opts false else Elab.async.setIfNotSet opts true
   opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts true
   if let some s := setup? then s.dynlibs.forM Lean.loadDynlib
   let (header, parserState, msgs) ← Parser.parseHeader inputCtx
@@ -722,6 +727,6 @@ def main (args : List String) : IO UInt32 := do
     | .error e => IO.eprintln s!"leanprof-elab-driver: {e}"; return 2
   match Leanprof.ElabDriver.parseArgs {} args with
   | .error e =>
-    IO.eprintln s!"leanprof-elab-driver: {e}\nusage: leanprof-elab-driver [--compact] [--heartbeats] [--defs] [--counts] [--why] [--threshold N] [--setup FILE] FILE.lean"
+    IO.eprintln s!"leanprof-elab-driver: {e}\nusage: leanprof-elab-driver [--compact] [--heartbeats] [--defs] [--counts] [--why] [--sequential] [--threshold N] [--setup FILE] FILE.lean"
     return 2
   | .ok a => Leanprof.ElabDriver.run a

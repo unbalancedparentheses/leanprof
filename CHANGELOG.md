@@ -84,6 +84,22 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   text report says so under the kinds, and with `--compact` (which does
   not trace inside terms and tactics) it says that kernel work in a tactic
   counts as elaboration. `Tests/Elab.lean` checks the split.
+- `elab`'s per-declaration times (in seconds, `--compact` or not) counted
+  the time a declaration waited for a worker thread (#5): one run reported
+  3,543 s of compile time for 1,307 s of CPU in 2 min 10 s, and about 20
+  one-line `decide +kernel` theorems of a 45 s file each showed the same
+  38.4 s. Lean elaborates proofs on worker threads and a trace node's time
+  is wall time. When it measures time, `elab` now elaborates one
+  declaration at a time (`Elab.async` off; the driver's new `--sequential`,
+  `-DElab.async=false` and the profile's setup file for `lean`), so each
+  time is the declaration's own work and they add up to no more than the
+  file's wall time; `elab.json` says so (`"sequential": true`, also in the
+  provenance) and so does the text. A large file takes as long as the sum
+  of its declarations. Heartbeats keep Lean's parallel elaboration. Time
+  reports from earlier versions are not comparable with new ones. New
+  `scripts/elab-time-check.py` (in CI): eight theorems doing the same work
+  show about the same time (they showed 0.09 s to 0.68 s), adding up to no
+  more than the process's wall time.
 
 ### `elab --why`: unfold your own wrapper first
 

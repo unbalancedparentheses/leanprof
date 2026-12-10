@@ -385,10 +385,22 @@ trace in full). The numbers are in the
 
 ## Totals
 
-A file's total is the sum of its commands' traced time. Lean elaborates
-proofs in parallel, so this is more than the file's wall time (Batteries'
-`List/Lemmas.lean`: 16.4 s of elaboration in a 1.5 s run), and per
-declaration it is the time that declaration took, whichever thread ran it.
+A file's total is the sum of its commands' traced time, and each
+declaration's time is its own work. Lean elaborates proofs on worker
+threads, and a traced time is wall time, so in a parallel elaboration a
+declaration's time also counted the time it waited for a thread and shared
+the CPU with the others: on Batteries' `List/Lemmas.lean`, 16.4 s of
+"elaboration" in a 1.5 s run; in a file of 20 `decide +kernel` theorems,
+each showed the file's whole 38 s. So when it measures time, `elab`
+elaborates one declaration at a time (`Elab.async` off; `"sequential":
+true` in `elab.json`), as `build-memory --decls` does: each time is the
+wall time of that declaration's own work, the declarations add up to no
+more than the file's wall time, and a file takes as long as the sum of its
+declarations, longer than `lake build` takes on a large file. Heartbeats
+(`--heartbeats`) count allocations per thread, which waiting does not
+change: they keep Lean's parallel elaboration. Reports from earlier
+versions measured times in parallel; compare times only between reports
+made the same way.
 A command Lean expands into another (`theorem Foo.bar` into `namespace Foo
 theorem bar end`, `variable (x) in theorem t …` into `section variable (x)
 theorem t … end`, `set_option o v in …`) is traced twice, the outer

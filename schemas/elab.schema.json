@@ -281,6 +281,10 @@
         ]
       }
     },
+    "sequential": {
+      "type": "boolean",
+      "description": "declarations elaborated one at a time (`Elab.async` off), so each time is the declaration's own work: true when `unit` is `ns`. Heartbeats keep Lean's parallel elaboration (false)"
+    },
     "timing": {
       "type": "object",
       "properties": {

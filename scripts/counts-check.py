@@ -119,7 +119,7 @@ try:
     w = files(j).get("Proj/W.lean", {})
     check("lean: the package's warningAsError is off for counting too (a setup of its own)",
           w.get("errors") == 0 and w.get("counts") is True and j.get("counts_missing") == [], (w, p.stderr[-1500:]))
-    setup = os.path.join(d, ".lake", "leanprof", "setup", "Proj.W.counting.setup.json")
+    setup = os.path.join(d, ".lake", "leanprof", "setup", "Proj.W.leanprof.setup.json")
     check("lean: the counting setup keeps the package's other settings and turns warningAsError off",
           os.path.exists(setup) and json.load(open(setup)).get("options", {}).get("warningAsError") is False
           and json.load(open(setup)).get("name") == "Proj.W", setup)

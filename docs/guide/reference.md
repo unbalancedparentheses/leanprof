@@ -257,7 +257,9 @@ outside the project they called directly) and `own_top` (that code's three
 costliest functions: `name`, `ns`). Compile reports from `elab`
 (`elab.json`, version 4, schema `leanprof.elab` version 2) have
 `"elab": true`, `"project"` (true with `--project`), `"unit": "ns"` or
-`"heartbeats"`, `total` (the sum of the files' `total`), `threshold`,
+`"heartbeats"`, `total` (the sum of the files' `total`), `sequential`
+(true with times: declarations elaborated one at a time, so each time is
+the declaration's own work; false with heartbeats), `threshold`,
 `timing` (`build_ns`, `profile_ns`, `report_ns`, `jobs`) and arrays. Every
 cost below (`total`, `elab`, `kernel`, `compile`, `lint`, `amount`) is in
 `unit`: nanoseconds, or heartbeats with `--heartbeats`. A field named `*_ns`
