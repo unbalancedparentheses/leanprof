@@ -155,6 +155,24 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
   let a := a.addMessage "F.lean" 1 (msg "[Elab.command] [7] ✅️ def c := 1" 30)
   check "elab: a command and the command it expands into are not counted twice"
     (near a.grand 111 && near ((a.lines.get? "F.lean:3").map (·.total) |>.getD 0) 111) s!"grand={a.grand}"
+  -- issue #8: kernel work inside elaboration (`decide +kernel`) is kernel work in the
+  -- columns, as in the kinds view; the compiler's column has what runs under it; an
+  -- `Elab.async` task's own time is elaboration in both
+  let k := ({ files := #[("F.lean", {})] } : Acc).addMessage "F.lean" 1
+    (msg "[Elab.command] [1000] ✅️ theorem big : 2 + 2 = 4 := by decide +kernel\n  [Elab.step] [900] ✅️ decide +kernel\n    [Meta.whnf] [100] ✅️ x\n    [Kernel] [700] ✅️ typechecking declarations [_proof_1]" 0)
+  let k := k.addMessage "F.lean" 1 (msg "[Elab.async] [60] ✅️ big\n  [Kernel] [50] ✅️ typechecking declarations [big]" 0)
+  let k := k.addMessage "F.lean" 1 (msg "[Elab.async] [300] ✅️ compiling\n  [Compiler] [250] ✅️ compiler\n    [Compiler.simp] [100] ✅️ simp\n    [Meta.whnf] [40] ✅️ y\n  [Meta.isDefEq] [20] ✅️ z" 0)
+  let line := (k.lines.get? "F.lean:3").getD {}
+  let file := (k.files[0]?.map (·.2)).getD {}
+  check "elab: the kernel column is the Kernel kind, kernel work inside a tactic included"
+    (near line.kernel 750 && near file.kernel 750 && near (k.byClass.getD "Kernel" 0) 750) s!"line={line.kernel} file={file.kernel}"
+  check "elab: the compiler column is its passes and what they run"
+    (near line.compile 250 && near file.compile 250 && near ((k.byClass.getD "Compiler" 0) + (k.byClass.getD "Compiler.simp" 0)) 210)
+    s!"compile={line.compile}"
+  check "elab: the phases add up to the total"
+    (near (line.elaboration + line.kernel + line.compile + line.lint) line.total && near line.total 1360 &&
+      near (file.elaboration + file.kernel + file.compile + file.lint) file.total && near line.elaboration 360)
+    s!"{line.elaboration} {line.kernel} {line.compile} {line.lint} {line.total}"
   -- exact source ranges: the driver's source nodes (a tactic sequence, a tactic whose
   -- macro expansion has its range, a term nested on the same line)
   check "elab: a source node's description"

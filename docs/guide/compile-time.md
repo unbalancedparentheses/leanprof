@@ -321,7 +321,22 @@ term and tactic ranges; it has no repeated work and no definitions behind
 the work. It costs close to plain `lean` (see the
 [comparison](../case-studies/compile-time-vs-lean-source-profiler.md)), so
 it is the one to leave on, or to run on a large project first. It needs the
-driver (without one, `elab` makes a full profile and says so).
+driver (without one, `elab` makes a full profile and says so). Kernel work
+a term or tactic does itself (`decide +kernel`) is inside it, so `--compact`
+counts it as elaboration; a full profile counts it as kernel work.
+
+## Where the phases come from
+
+The elaboration, kernel, compiler and linter columns split each command's
+cost by the trace class of each part of its work: the self time of `Kernel`
+nodes is kernel work, of `Compiler` and `Compiler.*` nodes (and what runs
+under them, such as the `Meta.whnf` calls a compiler pass makes) compiler
+work, of `Elab.lint` nodes (and what runs under them) linter work, and the
+rest elaboration. Kernel work inside elaboration, such as `decide +kernel`
+evaluating in a tactic, is kernel work, so the kernel column of every file
+and declaration adds up to the `Kernel` row of "where compile time went"
+(the self time by operation kind). Work under the threshold counts in the
+node around it, in both views.
 
 ## Whole projects
 

@@ -71,6 +71,19 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   `scripts/counts-check.py` (in CI) covers a package with
   `warningAsError`, `#guard_msgs`, a nested inductive type (Lean still
   fails on it with `diagnostics` on: reported) and `--compact`.
+- The `Kernel` kind total and the per-file kernel columns disagreed (#8):
+  5.3 G heartbeats against 2.3 G on the project. The columns split each
+  command by its first child (an `Elab.async` task whose first child was
+  `Kernel` was all kernel work, anything else all elaboration), so the
+  kernel's work inside elaboration (`decide +kernel` in a tactic) counted
+  as elaboration there and as `Kernel` by kind. Both views now come from
+  the same self times: kernel work is the self time of `Kernel` nodes,
+  wherever they are; compiler and linter work are `Compiler*` and
+  `Elab.lint` and what runs under them; elaboration is the rest. The kernel
+  columns of the files and declarations add up to the `Kernel` kind, the
+  text report says so under the kinds, and with `--compact` (which does
+  not trace inside terms and tactics) it says that kernel work in a tactic
+  counts as elaboration. `Tests/Elab.lean` checks the split.
 
 ### `elab --why`: unfold your own wrapper first
 

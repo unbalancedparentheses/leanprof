@@ -623,6 +623,20 @@ def findDecl? (decls : Std.HashMap String α) (name : String) : Option α :=
   let parts := name.splitOn "."
   (List.range (max 1 (parts.length - 1))).findSome? fun i => decls.get? (".".intercalate (parts.drop i))
 
+/-- The phases of compile time a report's columns split it into. -/
+inductive Phase where
+  | elaboration | kernel | compile | lint
+  deriving Inhabited, BEq
+
+/-- The phase a trace class's own work belongs to; `none`: its parent's. The kernel
+(`Kernel`, which has no children: it runs in C++), the compiler (`Compiler` and its passes,
+`Compiler.*`) and the linters (`Elab.lint`). -/
+def phaseOf (cls : String) : Option Phase :=
+  if cls == "Kernel" then some .kernel
+  else if cls == "Compiler" || cls.startsWith "Compiler." then some .compile
+  else if cls == "Elab.lint" || cls.startsWith "Elab.lint." then some .lint
+  else none
+
 /-- Fold one `lean --json` message of `file` into the accumulator: `m`
 without its `data`, which was read into `p`. -/
 def Acc.addParsed (a : Acc) (file : String) (scale : Float) (m : Json) (p : Parsed) : Acc := Id.run do
@@ -673,16 +687,7 @@ def Acc.addParsed (a : Acc) (file : String) (scale : Float) (m : Json) (p : Pars
   c := { c with total := c.total + rootAmt }
   let mut f := (a.files.back?.map (·.2)).getD {}
   f := { f with total := f.total + rootAmt }
-  if root.cls == "Elab.async" then
-    match (nodes[1]?.map (·.cls)) with
-    | some "Kernel" => c := { c with kernel := c.kernel + rootAmt }; f := { f with kernel := f.kernel + rootAmt }
-    | some "Compiler" => c := { c with compile := c.compile + rootAmt }; f := { f with compile := f.compile + rootAmt }
-    | some "Elab.lint" => c := { c with lint := c.lint + rootAmt }; f := { f with lint := f.lint + rootAmt }
-    | _ => c := { c with elaboration := c.elaboration + rootAmt }; f := { f with elaboration := f.elaboration + rootAmt }
-  else
-    c := { c with elaboration := c.elaboration + rootAmt }
-    f := { f with elaboration := f.elaboration + rootAmt }
-    if root.cls == "Elab.command" then
+  if root.cls == "Elab.command" then
       -- named without its doc comment and the `variable … in`, `set_option … in` before it;
       -- from the source when Lean cannot print it, or when the text kept ends inside the doc
       -- comment
@@ -700,7 +705,6 @@ def Acc.addParsed (a : Acc) (file : String) (scale : Float) (m : Json) (p : Pars
         -- (six `def UniversalCo…` of Mathlib were one declaration to `compare`)
         let fromSrc := if a.src.isEmpty then none else declName ((clean (sourceLine a.src ln)).replace "\n" " ")
         c := { c with name, declared := (fromSrc <|> declName (text.replace "\n" " ")).getD "" }
-  if !a.files.isEmpty then a := { a with files := a.files.modify (a.files.size - 1) fun (k, _) => (k, f) }
   -- tactic steps, by the line each is on: found in the source after the command's start,
   -- in the order Lean ran them; a step nested in one on the same line is not counted again
   if !a.src.isEmpty && !a.exact then
@@ -730,12 +734,26 @@ def Acc.addParsed (a : Acc) (file : String) (scale : Float) (m : Json) (p : Pars
       if n.timed && isSourceClass n.cls then
         if let some p := n.parent then
           childSum := childSum.modify p (· - n.amount + childSum[i]!)
+  -- the phase of each node's own work: that of its class (`phaseOf`), else its parent's,
+  -- else elaboration. Kernel work inside elaboration (`decide +kernel`, a kernel
+  -- reduction in a tactic) is kernel work, as in the "where compile time went" view, which
+  -- sums the same self times by class (issue #8)
+  let mut phase : Array Phase := Array.replicate nodes.size .elaboration
+  for i in [0:nodes.size] do
+    let inherited := (nodes[i]!.parent.bind (phase[·]?)).getD .elaboration
+    phase := phase.set! i ((phaseOf nodes[i]!.cls).getD inherited)
+  let mut inPhase : Float × Float × Float := (0, 0, 0)  -- kernel, compiler, linters
   -- self time per class; repeated operations; the line's heaviest nested operations
   for i in [0:nodes.size] do
     let n := nodes[i]!
     unless n.timed && !isSourceClass n.cls do continue
     let self := max 0 (n.amount - childSum[i]!) * scale
     a := { a with byClass := a.byClass.insert n.cls (a.byClass.getD n.cls 0 + self) }
+    match phase[i]! with
+    | .kernel => inPhase := (inPhase.1 + self, inPhase.2)
+    | .compile => inPhase := (inPhase.1, inPhase.2.1 + self, inPhase.2.2)
+    | .lint => inPhase := (inPhase.1, inPhase.2.1, inPhase.2.2 + self)
+    | .elaboration => pure ()
     if i > 0 && repeatable n.cls then
       -- only the outermost of a nest of the same class
       let nested := Id.run do
@@ -763,6 +781,14 @@ def Acc.addParsed (a : Acc) (file : String) (scale : Float) (m : Json) (p : Pars
         a := { a with ops := a.ops.insert k o' }
         let (lc, lt) := c.ops.getD k (0, 0)
         c := { c with top := c.top.push (amt, s!"[{n.cls}] {normalizeOp n.text}"), ops := c.ops.insert k (lc + 1, lt + amt) }
+  -- the root's cost by phase: kernel, compiler and linters as measured, elaboration the rest
+  let (kern, comp, lint) := inPhase
+  let rest := max 0 (rootAmt - kern - comp - lint)
+  c := { c with kernel := c.kernel + kern, compile := c.compile + comp, lint := c.lint + lint,
+                elaboration := c.elaboration + rest }
+  f := { f with kernel := f.kernel + kern, compile := f.compile + comp, lint := f.lint + lint,
+                elaboration := f.elaboration + rest }
+  if !a.files.isEmpty then a := { a with files := a.files.modify (a.files.size - 1) fun (k, _) => (k, f) }
   -- the constants behind the work
   for (name, kind, cost) in attributions nodes do
     let cost := cost.map (· * scale)
@@ -1629,6 +1655,10 @@ def main (argv : List String) : IO UInt32 := do
   IO.println "\n  where compile time went (self, by operation kind)"
   for (cls, x) in ((acc.byClass.toArray.qsort (fun a b => a.2 > b.2 || (a.2 == b.2 && a.1 < b.1))).toList.take o.top) do
     IO.println s!"  {pad (fmtAmt x) 12} {pad (pct x) 8} {cls}"
+  -- the columns below split the same self times by phase (`phaseOf`)
+  IO.println ("  (the kernel columns below add up to Kernel; the compiler and linter columns are Compiler* and Elab.lint " ++
+    "and what runs under them" ++ (if o.compact then "; with --compact, kernel work inside a term or tactic, such as " ++
+      "`decide +kernel`, is not traced and counts as elaboration)" else ")"))
   -- slowest files
   let fileRows := acc.files.qsort fun a b => a.2.total > b.2.total || (a.2.total == b.2.total && a.1 < b.1)
   if acc.files.size > 1 then
