@@ -63,13 +63,15 @@ flags = checked["flags"]
 status = {}
 for f in flags:
     status[f["runtime"]["status"]] = status.get(f["runtime"]["status"], 0) + 1
-ran = [f for f in flags if f["runtime"]["status"] in ("confirmed", "constants", "ran-no-copies")]
+# `inherited`: a flag found in a caller whose copies the run counted in the function it calls
+# (before static schema 2 such flags were `confirmed`)
+ran = [f for f in flags if f["runtime"]["status"] in ("confirmed", "inherited", "constants", "ran-no-copies")]
 c.note(f"{rev}: compiled functions scanned", static["functions"])
 c.note(f"{rev}: updates that can copy", static["updates"])
 c.exact(f"{rev}: flags (with strings outside loops)", len(flags), 63)
 c.note(f"{rev}: flags by run-time status", status)
 c.exact(f"{rev}: flagged functions that ran", len(ran), 36)
-c.exact(f"{rev}: ... and copied shared values", status.get("confirmed", 0), 20)
+c.exact(f"{rev}: ... and copied shared values", status.get("confirmed", 0) + status.get("inherited", 0), 20)
 # the copy sites of the run in the package's own code: flagged or not
 r = read_json(report)
 own = [x for x in r["copies"] if x["shared"] + x["multi_threaded"] > 0 and

@@ -26,6 +26,19 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   `doctor --json`); it checked only the root package's stash before.
   `scripts/interrupt-check.py` covers `--no-deps`, the artifact cache and
   `doctor` on a project with a git dependency.
+- `explain --static` counted the copies of a function once per caller (#9):
+  `readPinned` and `checkStep` each "confirmed" the 117 copies (403.8 MiB)
+  that the run counted in `Sha256.pad`, which both call. A flag found
+  through a caller now has only the copies the report counts in the caller
+  itself; the callee's are `inherited`, shown at each such caller and
+  labelled so ("inherited: 117 copies ... counted in Sha256.pad, the
+  function with the update, which 1 other caller also shows"), and counted
+  once, at the function that copied: `copying_functions`,
+  `copies_confirmed` and `bytes_confirmed` in `static.json`, and the
+  summary line. The static schema is now version 2 (`runtime.copies` of a
+  caller's flag no longer includes the callee's); the MCP `static_copies`
+  tool and the editor hints show `inherited`. `Tests/StaticCopies.lean`
+  checks two callers of one copying function.
 
 ### `elab --why`: unfold your own wrapper first
 

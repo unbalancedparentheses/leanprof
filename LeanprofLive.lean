@@ -865,6 +865,9 @@ def staticFindings (sj : Json) (filter : String) (limit : Nat) : Array String :=
     let st := str rt "status"
     let seen := match st with
       | "confirmed" => s!" [confirmed by the report: {fmtCount (num rt "copies")} copies, {fmtBytes (num rt "bytes")} in this function]"
+      | "inherited" =>
+        let i := (rt.getObjVal? "inherited").toOption.getD Json.null
+        s!" [inherited: {fmtCount (num i "copies")} copies, {fmtBytes (num i "bytes")} counted in {str i "function"}, the function with the update; none in this function]"
       | "constants" => " [ran: copies of a constant only]"
       | "ran-no-copies" => " [ran, no copies counted]"
       | "never-ran" => " [never ran in the report's run]"

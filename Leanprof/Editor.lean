@@ -233,6 +233,11 @@ def showStatic (path : String) (file : String) (fm : FileMap) : CommandElabM (Ar
     let (label, seen) := match str rt "status" with
       | "confirmed" => (s!"⚠ likely copy: {n} copies in the last run",
           s!"confirmed by the last run: {n} copies, {fmtBytes (num rt "bytes")} in this function")
+      | "inherited" =>
+        let i := (rt.getObjVal? "inherited").toOption.getD Json.null
+        (s!"⚠ likely copy: {(num i "copies").toUInt64} copies in {str i "function"} in the last run",
+          s!"inherited: the last run counted {(num i "copies").toUInt64} copies, {fmtBytes (num i "bytes")}, in " ++
+            s!"{str i "function"}, the function with the update, and none in this one")
       | "never-ran" => ("⚠ likely copy (never ran)", "the last run (with --auto) never ran this function")
       | "ran-no-copies" => ("⚠ likely copy (ran, none counted)", "the last run ran this function and counted no copies")
       | _ => ("⚠ likely copy", "")

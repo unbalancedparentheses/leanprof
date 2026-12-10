@@ -10,6 +10,10 @@
       "properties": {
         "name": {
           "const": "leanprof.static"
+        },
+        "version": {
+          "const": 2,
+          "description": "2: a flag found through a caller no longer counts the copies of the function it calls as its own (`runtime.inherited`, `copying_functions`)"
         }
       }
     },
@@ -100,15 +104,53 @@
             "type": "object",
             "properties": {
               "status": {
-                "type": "string"
+                "enum": [
+                  "",
+                  "confirmed",
+                  "inherited",
+                  "constants",
+                  "ran-no-copies",
+                  "never-ran",
+                  "not-seen"
+                ],
+                "description": "what the report says of the flag's own function (for a flag found through a caller, the caller): `confirmed`, copies of shared values counted in it; `inherited`, none in it, but copies counted in the function with the update it calls (`inherited`); `constants`, only copies of constants; `ran-no-copies`; `never-ran` (a report of `run --auto`); `not-seen`; empty without a report"
               },
               "copies": {
                 "type": "integer",
-                "minimum": 0
+                "minimum": 0,
+                "description": "copies counted in the flag's own function only: a callee's are `inherited`, never added here"
               },
               "bytes": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "inherited": {
+                "type": "object",
+                "description": "a flag found through a caller: the copies the report counted in the function with the update. The report cannot say which caller made it copy: every caller flagged for it shows them, and they count once (`copying_functions`)",
+                "properties": {
+                  "function": {
+                    "type": "string"
+                  },
+                  "copies": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "shared_with": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "how many other flags inherit the same copies"
+                  }
+                },
+                "required": [
+                  "function",
+                  "copies",
+                  "bytes",
+                  "shared_with"
+                ]
               }
             },
             "required": [
@@ -146,6 +188,57 @@
       ]
     },
     "confirmed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "flags with copies counted in their own function"
+    },
+    "inherited": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "flags whose only copies are those of a function they call (`runtime.inherited`)"
+    },
+    "copying_functions": {
+      "type": "array",
+      "description": "each function whose copies confirm or are inherited by a flag, once, with the flags that show them: each copy is counted once, in the function the report counted it in",
+      "items": {
+        "type": "object",
+        "properties": {
+          "function": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "copies": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "flags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "function",
+          "kind",
+          "copies",
+          "bytes",
+          "flags"
+        ]
+      }
+    },
+    "copies_confirmed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "copies in `copying_functions`, each counted once"
+    },
+    "bytes_confirmed": {
       "type": "integer",
       "minimum": 0
     },

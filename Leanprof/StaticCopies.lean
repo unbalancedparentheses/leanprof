@@ -680,9 +680,39 @@ def runtimeOf (report : Option Json) (names : Array String) (sym kind : String) 
   if (jarr j "untimed").any fun u => names.any (u.getStr?.toOption == some ·) then return ("not-seen", 0, 0)
   return ("never-ran", 0, 0)
 
+/-- Copies the report counted in one function, which flags take as evidence. -/
+structure Counted where
+  function : String
+  kind : String
+  copies : Nat
+  bytes : Nat
+  deriving Inhabited, BEq
+
+/-- The run-time evidence of a flag, each copy counted once, in the function the
+report counts it in: the status, copies and bytes of the flag's own function,
+and the copies it inherits. A flag found in the function with the update (`here`,
+`global`) has that function's copies. A flag found through a caller (the update
+is in `fnName`, the second reference in `caller`: name and C symbol) has the
+caller's own copies (the C compiler may have inlined the update into it), and
+inherits the callee's: the report counts them in the callee and cannot say
+which caller made it copy, so each such caller shows them, labelled
+`inherited`, and they count once, at the callee (`copyingFunctions`). Not
+inherited by a caller the report shows never ran. -/
+def flagRuntime (report : Option Json) (fnName sym kind : String) (caller : Option (String × String)) :
+    (String × Nat × Nat) × Option Counted :=
+  match caller with
+  | none => (runtimeOf report #[fnName] sym kind, none)
+  | some (callerName, callerSym) =>
+    let own := runtimeOf report #[callerName] callerSym kind
+    let (st, n, b) := runtimeOf report #[fnName] sym kind
+    let inherited := if st == "confirmed" && own.1 != "never-ran" then some { function := fnName, kind, copies := n, bytes := b }
+      else none
+    (if own.1 != "confirmed" && inherited.isSome then ("inherited", 0, 0) else own, inherited)
+
 def runtimeText : String × Nat × Nat → String
   | ("confirmed", n, b) =>
     s!"confirmed at run time: {n} {if n == 1 then "copy" else "copies"} of shared values, {fmtBytes b.toFloat}, in this function"
+  | ("inherited", _, _) => "no copies counted in this function"
   | ("constants", n, _) => s!"ran: {n} {if n == 1 then "copy" else "copies"} of a constant only"
   | ("ran-no-copies", _, _) => "ran, no copies counted"
   | ("never-ran", _, _) => "never ran"
@@ -732,7 +762,22 @@ structure Flag where
   /-- The update is in a function of Lean's core library (`Array.append`). -/
   core : Bool := false
   runtime : String × Nat × Nat := ("", 0, 0)
+  /-- A flag found through a caller: the copies the report counted in the function with
+  the update (`flagRuntime`), and how many other flags inherit them too. -/
+  inherited : Option Counted := none
+  sharedWith : Nat := 0
+  /-- The function whose copies are the flag's own: `fnName`, or for a flag found through
+  a caller, the caller. -/
+  owner : String := ""
   deriving Inhabited
+
+/-- What the flag inherits, in words. -/
+def Flag.inheritedText (fl : Flag) : String :=
+  match fl.inherited with
+  | some c => s!"inherited: {c.copies} {if c.copies == 1 then "copy" else "copies"}, {fmtBytes c.bytes.toFloat}, counted in " ++
+      s!"{c.function}, the function with the update" ++
+      (if fl.sharedWith == 0 then "" else s!", which {fl.sharedWith} other caller{if fl.sharedWith == 1 then "" else "s"} also show")
+  | none => ""
 
 /-- How sure the flag is. -/
 def Flag.confidence (fl : Flag) : String :=
@@ -750,15 +795,48 @@ def Flag.json (fl : Flag) : Json :=
     ("cause", fl.ex.cause), ("why", fl.ex.why), ("fix", fl.ex.fix), ("fix_code", Json.arr (fl.ex.code.map toJson)),
     ("lines", Json.arr ((dedup fl.ex.lines).qsort (· < ·) |>.map toJson)), ("strength", fl.ex.strength),
     ("confidence", fl.confidence), ("evidence", fl.evidence), ("via", fl.via), ("loop", fl.loop),
-    ("runtime", Json.mkObj [("status", st), ("copies", n), ("bytes", b)])]
+    ("runtime", Json.mkObj ([("status", toJson st), ("copies", toJson n), ("bytes", toJson b)] ++
+      match fl.inherited with
+      | some c => [("inherited", Json.mkObj [("function", toJson c.function), ("copies", toJson c.copies),
+          ("bytes", toJson c.bytes), ("shared_with", toJson fl.sharedWith)])]
+      | none => []))]
+
+/-- The functions whose copies confirm flags, each once: the copies the report
+counted in it, and the flags that show them (own or inherited). -/
+def copyingFunctions (flags : Array Flag) : Array (Counted × Array String) := Id.run do
+  let mut out : Array (Counted × Array String) := #[]
+  for fl in flags do
+    let own : Option Counted := if fl.runtime.1 == "confirmed" then
+        some { function := fl.owner, kind := fl.kind, copies := fl.runtime.2.1, bytes := fl.runtime.2.2 }
+      else none
+    for c in own.toArray ++ fl.inherited.toArray do
+      match out.findIdx? (fun (d, _) => d.function == c.function && d.kind == c.kind) with
+      | some i => out := out.modify i fun (d, ws) => (d, if ws.contains s!"{fl.file}:{fl.line}" then ws else ws.push s!"{fl.file}:{fl.line}")
+      | none => out := out.push (c, #[s!"{fl.file}:{fl.line}"])
+  return out
 
 /-- Shown without `--all`: updates of arrays, and of strings in a loop.
 Appending to a string that is still in use copies it, at about the cost of
 building the result, which happens anyway; in a loop it repeats. -/
 def Flag.shown (fl : Flag) (all : Bool) : Bool := all || fl.kind != "String" || fl.loop
 
-def explainStatic (argv : List String) : IO UInt32 := do
-  let o ← IO.ofExcept (parseOpts {} argv)
+/-- A scan's result: what `explain --static` writes and prints. -/
+structure Analysis where
+  /-- The flags shown (`Flag.shown`). -/
+  shown : Array Flag
+  hidden : Nat
+  modules : Nat
+  functions : Nat
+  updates : Nat
+  empty : Nat
+  /-- The report the flags were checked against, if any. -/
+  reportPath : Option String
+  stale : Array String
+  /-- The document written to `--out` (`schemas/static.schema.json`). -/
+  summary : Json
+
+/-- Scan the package's C (or `--ir-dir`'s) and check the flags against a report. -/
+def analyze (o : Opts) : IO Analysis := do
   let root : FilePath := o.srcDir.getD "."
   if o.srcDir.isSome && o.irDir.isNone then
     throw <| IO.userError s!"--src-dir needs --ir-dir; usage: leanprof {usage}"
@@ -870,32 +948,67 @@ def explainStatic (argv : List String) : IO UInt32 := do
     if seen.contains key then continue
     seen := seen.insert key
     let loop := isLoop s.f || (match s.via with | .caller g .. => isLoop g | _ => false)
-    let names := #[fnName] ++ (if callerName.isEmpty then #[] else #[callerName])
+    let caller := match s.via with
+      | .caller g .. => some (callerName, g.name)
+      | _ => none
+    let (runtime, inherited) := flagRuntime report fnName s.f.name s.kind caller
     flags := flags.push {
       file := at_.file, line, decl := callerDeclName, fnName, sym := s.f.name, kind := s.kind, op := s.fd.opName,
-      value,
-      ex := { ex with lines }, evidence, via, loop, runtime := runtimeOf report names s.f.name s.kind,
+      value, owner := (caller.map (·.1)).getD fnName, inherited,
+      ex := { ex with lines }, evidence, via, loop, runtime,
       viaKind := match s.via with | .here => "here" | .global _ => "global" | .caller .. => "caller",
       core := (coreUpdates.find? (·.1 == s.fd.op.fn)).isSome }
   flags := flags.qsort fun a b => a.file < b.file || (a.file == b.file && a.line < b.line)
   let shown := flags.filter (·.shown o.all)
   let hidden := flags.size - shown.size
+  -- callers that inherit the same function's copies: each says how many others show them
+  let shown := shown.map fun fl => match fl.inherited with
+    | some c => { fl with sharedWith := (shown.filter fun g => g.inherited.any fun d =>
+        d.function == c.function && d.kind == c.kind).size - 1 }
+    | none => fl
   let confirmed := shown.filter (·.runtime.1 == "confirmed")
+  let copying := copyingFunctions shown
   let modules := (files.map (·.2.2)).foldl (fun (acc : Array String) m => if acc.contains m then acc else acc.push m) #[]
-  let summary := Json.mkObj [("schema", Contract.schema "static"),
+  let summary := Json.mkObj [("schema", Contract.schema "static" 2),
     ("static", true), ("modules", modules.size), ("functions", result.functions), ("updates", result.updates),
     ("flags", Json.arr (shown.map (·.json))), ("hidden_string_flags", hidden), ("suppressed_empty", result.empty),
     ("report", if report.isSome then toJson reportPath else Json.null),
-    ("confirmed", confirmed.size), ("stale_sources", Json.arr (stale.map toJson))]
+    ("confirmed", confirmed.size), ("inherited", (shown.filter (·.runtime.1 == "inherited")).size),
+    -- each copy once, in the function the report counted it in
+    ("copying_functions", Json.arr (copying.map fun (c, ws) => Json.mkObj [("function", c.function), ("kind", c.kind),
+      ("copies", c.copies), ("bytes", c.bytes), ("flags", Json.arr (ws.map toJson))])),
+    ("copies_confirmed", toJson (copying.foldl (fun (n : Nat) (c, _) => n + c.copies) 0)),
+    ("bytes_confirmed", toJson (copying.foldl (fun (n : Nat) (c, _) => n + c.bytes) 0)),
+    ("stale_sources", Json.arr (stale.map toJson))]
+  return { shown, hidden, modules := modules.size, functions := result.functions, updates := result.updates,
+           empty := result.empty, reportPath := if report.isSome then some reportPath else none, stale, summary }
+
+def explainStatic (argv : List String) : IO UInt32 := do
+  let o ← IO.ofExcept (parseOpts {} argv)
+  let a ← analyze o
+  let shown := a.shown
+  let summary := a.summary
   IO.FS.createDirAll ((o.out : FilePath).parent.getD ".")
   IO.FS.writeFile o.out (summary.compress ++ "\n")
   if o.json then
     IO.println summary.pretty
     return 0
+  let confirmed := shown.filter (·.runtime.1 == "confirmed")
+  let inherited := shown.filter (·.runtime.1 == "inherited")
+  let copying := copyingFunctions shown
+  let copies := copying.foldl (fun (n : Nat) (c, _) => n + c.copies) 0
+  let bytes := copying.foldl (fun (n : Nat) (c, _) => n + c.bytes) 0
   IO.println (s!"leanprof explain --static: {shown.size} likely {if shown.size == 1 then "copy" else "copies"} in " ++
-    s!"{modules.size} module{if modules.size == 1 then "" else "s"} ({result.functions} compiled functions, " ++
-    s!"{result.updates} updates that copy a shared value), from the compiler's IR; nothing was run" ++
-    (if report.isSome then s!"; {confirmed.size} confirmed by {reportPath}" else "") ++ "\n")
+    s!"{a.modules} module{if a.modules == 1 then "" else "s"} ({a.functions} compiled functions, " ++
+    s!"{a.updates} updates that copy a shared value), from the compiler's IR; nothing was run" ++
+    (match a.reportPath with
+      | some p => s!"; {confirmed.size} confirmed by {p}" ++
+          (if inherited.isEmpty then "" else s!", {inherited.size} more inherit copies counted in a function they call") ++
+          (if copying.isEmpty then "" else s!" ({copies} copies, {fmtBytes bytes.toFloat}, in {copying.size} " ++
+            s!"function{if copying.size == 1 then "" else "s"}, each copy counted once)")
+      | none => "") ++ "\n")
+  let stale := a.stale
+  let hidden := a.hidden
   unless stale.isEmpty do
     IO.println (s!"  note: {stale.size} source file(s) changed since they were compiled ({stale[0]!}" ++
       s!"{if stale.size > 1 then ", ..." else ""}): rebuild for current results\n")
@@ -903,6 +1016,7 @@ def explainStatic (argv : List String) : IO UInt32 := do
     let rt := runtimeText fl.runtime ++
       (if fl.core && fl.runtime.1 != "confirmed" && !fl.runtime.1.isEmpty then
         "; the update is in Lean's core library, whose copies `leanprof run --core` counts" else "")
+    let rt := if fl.inherited.isSome then s!"{fl.inheritedText}; {rt}" else rt
     IO.println (s!"{fl.file}:{fl.line}  {fl.decl}  {fl.op} of `{fl.value}`" ++ (if rt.isEmpty then "" else s!"  [{rt}]"))
     IO.println (wrap s!"  why: {fl.ex.why}" "       ")
     unless fl.ex.fix.isEmpty do IO.print (wrap s!"  fix: {fl.ex.fix}" "       " ++ "\n" ++ codeBlock fl.ex.code)
@@ -913,8 +1027,8 @@ def explainStatic (argv : List String) : IO UInt32 := do
   if hidden > 0 then
     IO.println (s!"{hidden} append{if hidden == 1 then "" else "s"} to strings still in use outside loops not " ++
       "shown (--all): each copies the string, at about the cost of building the result.")
-  if result.empty > 0 then
-    IO.println s!"{result.empty} update(s) of empty arrays or constants (`Array.mkEmpty`, `#[]`, literals), which copy little and once, not shown."
+  if a.empty > 0 then
+    IO.println s!"{a.empty} update(s) of empty arrays or constants (`Array.mkEmpty`, `#[]`, literals), which copy little and once, not shown."
   IO.println "A flag is a likely copy when that path runs, not a measurement: `leanprof run EXE` counts the copies."
   return 0
 
