@@ -12,6 +12,7 @@ dump, ping, an unknown tool, an unknown method and a malformed line.
 Every tool result must carry `structuredContent` that follows the tool's
 `outputSchema`, and failures a typed `error` (code, retryable, hint).
 """
+import atexit
 import importlib.util
 import json
 import os
@@ -20,6 +21,10 @@ import subprocess
 import sys
 import tempfile
 import time
+
+# every scratch directory of the checks, under one removed at exit
+SCRATCH = tempfile.mkdtemp(prefix="leanprof-mcp-")
+atexit.register(shutil.rmtree, SCRATCH, ignore_errors=True)
 
 exe = sys.argv[1] if len(sys.argv) > 1 else ".lake/build/bin/leanprof"
 proc = subprocess.Popen([exe, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -103,7 +108,7 @@ check("doctor", not err and last.get("ready") is True and "copybug" in last["doc
       and last["doctor"]["project"]["test_driver"] == "tests" and last["modes"]["run"]["available"] is True
       and last["doctor"]["lean"]["supported"] is True and last["doctor"]["elab_driver"]["status"] != "unavailable"
       and "leanprof doctor" in text, last)
-text, err = tool("doctor", cwd=tempfile.mkdtemp(prefix="leanprof-mcp-doctor-"))
+text, err = tool("doctor", cwd=tempfile.mkdtemp(prefix="leanprof-mcp-doctor-", dir=SCRATCH))
 check("doctor outside a project: not ready, with a not_lake_project setup failure",
       not err and last.get("ready") is False and "not_lake_project" in [f["code"] for f in last["setup_failures"]]
       and last["modes"]["run"]["available"] is False and last["modes"]["run"]["why"], last)
@@ -261,12 +266,12 @@ text, err = tool("measure_pair", base=".lake/build/bin/copybug", candidate=".lak
                  base_cwd="/", runs=6)
 check("measure_pair refuses a working directory that is not a Lake project", err and "not a Lake project" in text, text)
 check("measure_pair: that refusal is not_lake_project", code() == "not_lake_project", last)
-text, err = tool("run", cwd=tempfile.mkdtemp(prefix="leanprof-mcp-noproject-"), executable="x")
+text, err = tool("run", cwd=tempfile.mkdtemp(prefix="leanprof-mcp-noproject-", dir=SCRATCH), executable="x")
 check("run outside a Lake project: not_lake_project", err and code() == "not_lake_project", last)
 # the directories it runs in by default: `cwd` names a directory that is not
 # a project, the binaries are absolute, and `check_output` (deleted before
 # each run) is a file there
-outside_cwd = tempfile.mkdtemp(prefix="leanprof-mcp-cwd-")
+outside_cwd = tempfile.mkdtemp(prefix="leanprof-mcp-cwd-", dir=SCRATCH)
 important = os.path.join(outside_cwd, "important.txt")
 with open(important, "w") as f:
     f.write("keep me\n")
@@ -289,7 +294,7 @@ text, err = tool("measure", executable="copybug", out="../outside.json")
 check("measure refuses a summary path outside the project", err and "inside the project" in text, text)
 # through a symbolic link: a directory in the project pointing out of it, and
 # the file itself a link
-outside_dir = tempfile.mkdtemp(prefix="leanprof-mcp-outside-")
+outside_dir = tempfile.mkdtemp(prefix="leanprof-mcp-outside-", dir=SCRATCH)
 os.makedirs(".lake/leanprof", exist_ok=True)
 links = [".lake/leanprof/mcp-external", ".lake/leanprof/mcp-link.json"]
 for l in links:
@@ -347,6 +352,12 @@ if ok:
 check("dump", ok, text)
 server.terminate()
 server.wait()
+# a killed program leaves its live snapshot and flight marker (by design): the check's to remove
+for f in (f"leanprof-{server.pid}.live.json", f"leanprof-{server.pid}.flight"):
+    try:
+        os.remove(os.path.join(tempfile.gettempdir(), f))
+    except FileNotFoundError:
+        pass
 
 # live snapshots mark copies of tiny values (`tiny`), and the live view and
 # `hot` summarize them as `run` does; LEANPROF_ALL_COPIES=1 lists them
@@ -370,7 +381,7 @@ for all_copies in ("0", "1"):
 
 # experiments, on a copy of Tests/Experiment in a fresh git repository; without
 # an executable the measure is compile heartbeats (no instrumented build)
-exp = tempfile.mkdtemp(prefix="leanprof-mcp-experiment-")
+exp = tempfile.mkdtemp(prefix="leanprof-mcp-experiment-", dir=SCRATCH)
 shutil.copytree("Tests/Experiment", exp, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".lake", "result.txt"))
 genv = dict(os.environ, GIT_AUTHOR_NAME="mcp-check", GIT_AUTHOR_EMAIL="mcp@example.invalid",
             GIT_COMMITTER_NAME="mcp-check", GIT_COMMITTER_EMAIL="mcp@example.invalid")

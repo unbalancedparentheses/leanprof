@@ -39,7 +39,7 @@ putting them back) got wrong is here, run against this one:
 "Normal" is checked by running the program with LEANPROF_JSON set: an
 instrumented build writes a report, a normal one does not.
 """
-import hashlib, json, os, shutil, signal, stat, subprocess, sys, tempfile, time
+import atexit, hashlib, json, os, shutil, signal, stat, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LP = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, ".lake", "build", "bin", "leanprof")
@@ -64,7 +64,11 @@ DEP = '''def collect (n : Nat) : Array Nat := Id.run do
   return xs.push hist.size
 '''
 USES_DEP = 'import Dep\ndef main : IO Unit := IO.println s!"{(collect 100).size}"\n'
-ENV = dict(os.environ, LEANPROF_QUIET="1")
+# a Lake cache of the checks' own: what the user's (~/.cache/lake) holds for packages
+# named like the fixtures would otherwise come back into their builds, read-only
+LAKE_CACHE = tempfile.mkdtemp(prefix="leanprof-lake-cache-")
+atexit.register(shutil.rmtree, LAKE_CACHE, ignore_errors=True)
+ENV = dict(os.environ, LEANPROF_QUIET="1", LAKE_CACHE_DIR=LAKE_CACHE)
 failures = 0
 
 
@@ -425,7 +429,11 @@ def dep_checks(base, root_build, dep_build, root_bin="bin", root_lib=None):
             for f in fs:
                 rel = os.path.relpath(os.path.join(d, f), b)
                 if rel in ours and b"leanprof_" in open(ours[rel], "rb").read():
-                    shutil.copyfile(ours[rel], os.path.join(d, f))
+                    # replaced, not written through: the file may be read-only, or a link
+                    # to an entry of Lake's cache
+                    dst = os.path.join(d, f)
+                    shutil.copyfile(ours[rel], dst + ".planted")
+                    os.replace(dst + ".planted", dst)
                     planted += 1
     check(f"{label}doctor: the test starts with instrumented objects in both packages",
           any(".lake/packages" in o for o in instrumented(builds)) and
