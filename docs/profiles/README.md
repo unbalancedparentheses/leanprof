@@ -102,3 +102,25 @@ at the error.
 To compare a run of your own against these, download the report and give
 both to `leanprof html` (base first): every level of the project view then
 shows the base, the change and whether it is a regression.
+
+## Publishing a chunked static site for huge repositories (all of Mathlib)
+
+For repositories with thousands of modules (such as all ~8,555 files of
+Mathlib), a single self-contained `index.html` is too large for a browser tab.
+Use `leanprof html --site DIR` to emit a lightweight `index.html` plus
+lazy-loaded per-module chunks in `DIR/modules/`, or run the resumable batch
+publisher `scripts/publish-site.py` directly on a project:
+
+```
+# after `lake exe cache get` (or `lake build`):
+python3 scripts/publish-site.py --roots Mathlib --jobs 12 --batch-size 40 \
+  --title "Mathlib v4.35.0 (all modules)" /path/to/mathlib4 /path/to/site-mathlib
+python3 -m http.server -d /path/to/site-mathlib 8080
+```
+
+Each batch checkpoints to `OUT_DIR/.work/` (so interrupted runs resume
+automatically), strips machine-local paths, and writes each module's
+declarations, exact tactic/term ranges, repeated work, unfolded definitions,
+and source snippets to its own JSON chunk under `modules/`. Deploy the output
+directory to a dedicated static host or `gh-pages` branch rather than checking
+hundreds of megabytes of JSON into `main`.

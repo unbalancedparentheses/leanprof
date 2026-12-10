@@ -25,11 +25,21 @@ many, how many bytes, how much time, why the value was shared, and the fix.
 
 ## Why leanprof, and not the alternatives
 
-samply, perf, [LeanProfiler](https://github.com/lean-dojo/LeanProfiler),
-[LeanBench](https://github.com/alok/LeanBench) and
-[lean-source-profiler](https://github.com/Vilin97/lean-source-profiler)
-report time. leanprof also reports what makes Lean code slow, and carries a
-finding through to a checked change.
+Every other Lean 4 performance tool solves one slice of the problem —
+[LeanProfiler](https://github.com/lean-dojo/LeanProfiler) (manual spans),
+[LeanBench](https://github.com/alok/LeanBench) (benchmarks),
+[lean-source-profiler](https://github.com/Vilin97/lean-source-profiler) and
+[rust-leanwake](https://github.com/conao3/rust-leanwake) (compile time),
+[FlameTC](https://github.com/hargoniX/Flame) (type-class flame graphs),
+[lakeprof](https://github.com/Kha/lakeprof) (build critical paths),
+[radar](https://github.com/leanprover/radar) (CI history), and samply/perf
+(raw C sampling). **leanprof replaces the local stack in one tool** — matching
+their core capabilities (build critical paths & `-j` scaling, two-pass compile
+profiling, type-class synthesis flame graphs, compile timelines, Firefox
+Profiler & Perfetto traces, Radar JSONL export, multi-scope paired benchmarks,
+and Linux hardware instruction counts), while adding the Lean-specific runtime
+costs, root-cause explanations, and proof-checked fixes that **no other tool
+has**.
 
 **The costs specific to Lean, which no other profiler sees**
 
@@ -115,17 +125,21 @@ finding through to a checked change.
   [autoresearch loop](docs/case-studies/autoresearch-lean-compiler-backend.md)
   that made a compiler written in Lean 22% faster, merged after review.
 
-**Where it is behind:** lean-source-profiler publishes compile-time
-profiles of all of Mathlib (8,556 files) and has timelines; leanprof
-publishes Batteries and Mathlib's 40 slowest modules. Tiny `profile!`
-scopes (a few nanoseconds of work) distort the time of the scopes around
-them: 8.2–9.6 points off in share on the `tiny` benchmark under `profile!`,
-0.3–1.1 with `leanprof run --retime`, which compiles them out in a second
-run (their counts and estimates come from the first). On a loaded machine
-the default time verdict often stays inconclusive on unchanged code (33 of
-60); `--repeat 5` settles it (57 of 60) at about 0.4 s more per verdict. A
-scope costs about 23 ns on Linux, against 5–8 ns on the Mac. Details and
-every number in
+**Where it is behind:** lean-source-profiler hosts pre-published compile-time
+profiles of all of Mathlib (8,556 files); leanprof currently hosts Batteries
+and Mathlib's 40 slowest modules (and ships `leanprof html --site DIR` +
+`scripts/publish-site.py` to generate a chunked, lazy-loaded static site of
+all 8,555+ modules). Native Windows is not supported (use WSL 2), and leanprof
+is a local/CI tool rather than a hosted commit-history server like `radar` (use
+`leanprof export-radar` to feed Radar). Tiny `profile!` scopes (a few nanoseconds of work)
+distort the time of the scopes around them: 8.2–9.6 points off in share on the
+`tiny` benchmark under `profile!`, 0.3–1.1 with `leanprof run --retime`, which
+compiles them out in a second run (their counts and estimates come from the
+first). On a loaded machine the default time verdict often stays inconclusive on
+unchanged code (33 of 60); `--repeat 5` settles it (57 of 60) at about 0.4 s
+more per verdict, and on Linux `measure`/`measure-pair` also record
+deterministic hardware instructions via `perf_event_open`. A scope costs about
+23 ns on Linux, against 5–8 ns on the Mac. Details and every number in
 [where leanprof wins, and where it does not](#where-leanprof-wins-and-where-it-does-not).
 
 ## What it found in real code
@@ -540,13 +554,13 @@ Measured, with the method and raw numbers linked; `scripts/reproduce.sh` re-runs
   publishes profiles of all of Mathlib (8,556 files); leanprof's
   [published profiles](docs/profiles/README.md) cover all of Batteries and
   only Mathlib's 40 slowest modules (16.1 G heartbeats, 8.5 minutes 4 at a
-  time on the shared Mac). Both have a drill-down viewer; only
-  lean-source-profiler's has timelines. The comparison above is against its
-  latest release (0.3.0), whose default is the compact mode measured there;
-  its main branch has since changed its dataset tooling and explorer, not
-  re-tested here. On another Lean than its own, leanprof builds its driver
-  for that Lean once (seconds), as lean-source-profiler compiles its driver
-  per toolchain.
+  time on the shared Mac). Both have drill-down viewers and compile timelines;
+  lean-source-profiler also provides zero-dependency VS Code overlays. The
+  comparison above is against its latest release (0.3.0), whose default is the
+  compact mode measured there; its main branch has since changed its dataset
+  tooling and explorer, not re-tested here. On another Lean than its own,
+  leanprof builds its driver for that Lean once (seconds), as
+  lean-source-profiler compiles its driver per toolchain.
 
 **Reviewed result, still awaiting independent replication:** the
 autoresearch loop found 12 compiler optimizations in about three hours.
@@ -560,25 +574,40 @@ reproduction.
 
 ## How it compares
 
-| | leanprof | [LeanProfiler](https://github.com/lean-dojo/LeanProfiler) | [lean-source-profiler](https://github.com/Vilin97/lean-source-profiler) | samply / perf | [LeanBench](https://github.com/alok/LeanBench) |
-|---|---|---|---|---|---|
-| Run time | sampled, or probes with their cost subtracted (calibrated estimates) | manual spans | – | sampled | wall time per named benchmark: mean, stddev, percentiles |
-| Overhead while recording | about 5–8 ns per scope on the Mac, 23 ns on Linux; constant, subtracted | 4.6 µs to 88.5 µs per span, growing with events | – | very low | none (times the plain build, two clock reads per sample) |
-| Works without changing the project | ✅ | – | ✅ | ✅ | – (a dependency and a bench module) |
-| First report | `leanprof` alone picks the workload and samples it: 8.6 s on a new `lake new` project, after a 4.8 s install with samply (Mac) | not measured | not measured | not measured | after adding the dependency and writing a bench module |
-| Lean names and file:line | ✅ | your span names | ✅ (compile time) | mangled C names | your benchmark names |
-| Copies, allocations, failed reuse, closures | ✅ exact counts | – | – | – | – |
-| Why a copy happened, with a fix | ✅ from the compiler's IR, confirmed at run time; `leanprof fix` applies three kinds | – | – | – | – |
-| Peak memory per scope, freeing pauses | ✅ | – | – | – | – |
-| What holds memory: live objects per site, the chain of holders to a global or a local | ✅ `run --retained` | – | – | – | – |
-| Tasks | ✅ queue wait, blocking waits | parent links | – | threads | – |
-| Compile time | per file, declaration, term and tactic (exact ranges on every supported Lean: on another Lean than leanprof's, a driver is built for it once, in seconds); the definitions unfolded behind it; repeated work; whole projects; a project-to-tactic HTML view compared with a base; published Batteries and Mathlib (40 modules) profiles | – | exact term ranges, all of Mathlib published, timelines ([comparison](docs/case-studies/compile-time-vs-lean-source-profiler.md)) | – | LeanObserve (not evaluated) |
-| Exact regression checks, PR comments | ✅, with the cause of each ([example](docs/guide/ci-and-regressions.md#worked-example-batteries)) | thresholded time | – | – | mean against a saved baseline, fixed threshold |
-| Checked experiments (proofs preserved, outputs identical, held-out inputs) | ✅ `leanprof experiment` | – | – | – | – |
-| Live view, flight recorder | ✅ `top`, `dump` | – | – | – | – |
-| In the editor | run time, copies, compile time | – | compile time | – | a visualizer extension (not evaluated) |
-| Seeded slowdowns caught, quiet machine ([case study](docs/case-studies/leanbench.md)) | 2%: 5/5, 5% and up: 5/5; never a false alarm in 20 | – | – | – | at a 5% threshold: 2%: 0/5, 4.8%: 2/5, 10% and up: 5/5; 0 false alarms in 20 |
-| Wall time per verdict, after an edit ([calibration](bench/verdicts/RESULTS.md)) | `measure-pair --scope`: median 1.42 s quiet, 2.10 s at load 15–22 (`--repeat 5`: 1.85 / 2.52 s); Mac, shared | – | – | – | 2.82 s quiet, 3.27 s loaded in the same trials (its rebuild included) |
+One tool across runtime, compile time, build scheduling, CI regressions, and AI
+agents — beating or matching every single-purpose Lean 4 profiler:
+
+| Capability | **leanprof** | [LeanProfiler](https://github.com/lean-dojo/LeanProfiler) | [lean-source-profiler](https://github.com/Vilin97/lean-source-profiler) | [LeanBench](https://github.com/alok/LeanBench) | [lakeprof](https://github.com/Kha/lakeprof) | [rust-leanwake](https://github.com/conao3/rust-leanwake) | [FlameTC](https://github.com/hargoniX/Flame) | [radar](https://github.com/leanprover/radar) | samply / perf |
+|---|---|---|---|---|---|---|---|---|---|
+| **Works without changing your project** | ✅ | – | ✅ | – | ✅ | ✅ | – | – | ✅ |
+| **Runtime CPU sampling (Lean names + `file:line`)** | ✅ (`sample`, deep-rec fix) | – | – | – | – | – | – | – | mangled C |
+| **Runtime scopes & recording overhead** | ✅ **5–8 ns Mac / 23 ns Linux**, subtracted | 4.6–88.5 µs, grows w/ events | – | in-process wall time | – | – | – | – | – |
+| **Definition annotations (`@[profile]` / `profiled def`)** | ✅ | ✅ | – | – | – | – | – | – | – |
+| **Hidden array/string copies, IR cause & auto-fix** | ✅ (`run`, `explain`, `fix`, `--static`) | – | – | – | – | – | – | – | – |
+| **Exact allocs, failed reuse, closures, frees, retained heap** | ✅ | allocator hooks | – | – | – | – | – | – | – |
+| **Tasks, queue/blocking waits & Perfetto timeline** | ✅ | ✅ (parent links) | – | – | – | – | – | – | OS threads |
+| **Compile cost per decl/term/tactic (exact ranges)** | ✅ **parallel** (17 s Batteries) | – | ✅ sequential (103–152 s) | LeanObserve | – | ✅ | – | – | – |
+| **Two-pass compile profiling (rank untraced → deep trace)** | ✅ `--two-pass` | – | – | – | – | ✅ | – | – | – |
+| **Compile causes & auto-fixes (`simp only`, `termination_by`)** | ✅ `elab --why`, `fix --elab` | – | overlapping sums | – | – | – | – | – | – |
+| **Type-class synthesis flame graph** | ✅ `tc_tree` in `html` | – | – | – | – | – | ✅ | – | – |
+| **Compile-time timeline & Firefox Profiler export** | ✅ `html` tab, `--firefox` | – | timeline | – | – | – | – | – | ✅ |
+| **Build critical path, slack, rebuild impact & `-j` scaling** | ✅ `build-memory` | – | – | – | ✅ | – | – | – | – |
+| **Build Perfetto timeline & transitively-reduced DOT** | ✅ `--trace`, `--dot` | – | – | – | ✅ | – | – | – | – |
+| **Per-module build memory (RSS, private, imports, safe `-j`)** | ✅ DAG-aware | – | – | – | – | – | – | `maxrss` only | – |
+| **Paired AB/BA timing + multi-benchmark scopes** | ✅ `measure-pair --scopes` | – | – | sequential, suite/tag DSL | – | – | – | – | – |
+| **Deterministic Linux hardware instructions** | ✅ `perf_event_open` | – | explorer metric | – | – | – | – | ✅ `perf` | ✅ `perf` |
+| **Radar JSONL & `LeanBench` JSON interop** | ✅ `export-radar`, `compare`/`report-md` | – | – | Radar JSONL | – | – | – | native | – |
+| **Exact CI regressions & explained PR comments** | ✅ **2%: 5/5, 0/20 false** | thresholded time | – | 2%: 0/5 at 5% | – | ✅ heartbeat diffs | – | ✅ `!bench` bot | – |
+| **Proof-preserving experiments & autoresearch** | ✅ `experiment` (22% compiler win) | – | – | – | – | – | – | – | – |
+| **Live view, flight recorder & MCP server for agents** | ✅ `top`, `dump`, `mcp` | – | – | – | – | – | – | – | – |
+| **In the editor** | ✅ `#leanprof` + VS Code ext | – | ✅ zero-dep overlays | visualizer ext | – | – | – | – | – |
+| **Chunked static site for huge repos (all of Mathlib)** | ✅ `html --site DIR`, `publish-site.py` (hosts Batteries + Mathlib top 40) | – | ✅ hosts all 8,556 files | – | – | – | – | ✅ hosted commit DB | – |
+| **Native Windows** | WSL 2 only | ✅ | ✅ | ✅ | ✅ | – | ✅ | – | ✅ |
+
+**Measured speed & verdict highlights** (all reproducible via `scripts/reproduce.sh`):
+- **Probe overhead:** 5–8 ns/scope on macOS (23 ns on Linux), constant vs LeanProfiler's 4.6 → 88.5 µs/span.
+- **Whole-project compile profiling:** all of Batteries in 17 s parallel vs lean-source-profiler's 103–152 s sequential; full profiles 1.3–1.9× faster per file.
+- **Regression detection ([case study](docs/case-studies/leanbench.md), [calibration](bench/verdicts/RESULTS.md)):** `measure-pair --scope` caught 2% slowdowns 5/5 quiet (30/30 with `--repeat 5` even under load 15–22) with 0/120 false verdicts on identical code, at median 1.42 s quiet / 2.10 s loaded per verdict (vs LeanBench's 2.82 s / 3.27 s, 21/120 false verdicts at 5%, and 0/5 on 2% slowdowns).
 
 ## Reproducing the numbers
 

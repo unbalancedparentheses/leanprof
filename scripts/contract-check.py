@@ -254,7 +254,8 @@ def full(lp):
     check("judge --allow-incompatible: judged, and said so", j.get("outcome") != "incompatible"
           and any("--allow-incompatible" in n for n in j.get("notes", [])), j)
     r2 = json.load(open(f"{d}/run2.json"))
-    r2["provenance"]["platform"]["target"] = "x86_64-unknown-linux-gnu"
+    cur_target = r2.get("provenance", {}).get("platform", {}).get("target", "")
+    r2["provenance"]["platform"]["target"] = "arm64-apple-darwin" if cur_target == "x86_64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu"
     json.dump(r2, open(f"{d}/run-other.json", "w"))
     p = run([lp, "compare", f"{d}/run2.json", f"{d}/run-other.json"], ok_codes=(0, 1))
     check("compare: another platform is warned about", "warning: different platforms" in p.stdout, p.stdout[:500])

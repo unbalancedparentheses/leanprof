@@ -257,5 +257,31 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
       s!"grand={a.grand} errors={← errors.get}"
     check s!"elab: descriptions that are never reported are not kept ({chunk}-byte reads)"
       ((← kept.get) * 4 < big.utf8ByteSize) s!"kept={← kept.get} of {big.utf8ByteSize}"
+  -- type-class synthesis flame tree (`tc_tree`): nested subgoals and failed backtracking cost
+  let tcTrace := "[Elab.command] [0.020000] ✅️ def x := a + b
+  [Meta.synthInstance] [0.012000] ✅️ HAdd Nat Nat Nat ↦ instHAdd
+    [Meta.synthInstance.apply] [0.004000] ❌️ apply @instBad to HAdd Nat Nat Nat
+      [Meta.synthInstance] [0.003000] ❌️ BadSub Nat
+    [Meta.synthInstance.apply] [0.005000] ✅️ apply @instHAdd to HAdd Nat Nat Nat
+      [Meta.synthInstance] [0.002000] ✅️ Add Nat ↦ instAddNat"
+  let tcNodes := parseTrace tcTrace
+  let tcT := ({} : TcTree).addNodes 1000 tcNodes
+  let tcTotals := tcT.totals
+  check "elab: type-class synthesis flame tree captures hierarchy and failed backtracking"
+    (near tcTotals[0]!.1 12.0 && near tcTotals[0]!.2 4.0 && tcT.nodes.size == 6 && tcT.toJson.isSome)
+    s!"total={tcTotals[0]!.1} failed={tcTotals[0]!.2} nodes={tcT.nodes.size}"
+  -- option parsing for --two-pass, --all-files, --firefox
+  let o1 := parseOpts {} ["--project", "--all-files", "--two-pass", "3", "--firefox", "ff.json"]
+  let o2 := parseOpts {} ["--two-pass", "Examples/ElabHeavy.lean"]
+  check "elab: parse --two-pass, --all-files, --firefox"
+    (match o1, o2 with
+     | .ok a, .ok b => a.project && a.allFiles && a.twoPass == some 3 && a.firefox == some "ff.json" &&
+         b.twoPass == some 5 && b.files == #["Examples/ElabHeavy.lean"]
+     | _, _ => false) ""
+  -- Firefox Profiler JSON export
+  let ff := firefoxProfileJson true #[("F.lean:1", { total := 50000, elaboration := 40000, kernel := 10000, name := "def f", seq := 0 })]
+  let ffThreads := (ff.getObjValAs? (Array Lean.Json) "threads").toOption.getD #[]
+  check "elab: Firefox Profiler JSON exports valid thread and samples"
+    (ffThreads.size == 1 && ((ff.getObjVal? "meta" >>= (·.getObjValAs? Nat "version")).toOption == some 29)) ""
 
 end Tests.Elab

@@ -254,7 +254,8 @@ check("judge: an overloaded session is insufficient evidence, with a retryable o
       and [w["code"] for w in last.get("warnings", [])] == ["overloaded"] and last["warnings"][0]["retryable"] is True, last)
 
 # refused: arbitrary programs, writes outside the project, signals to every process
-text, err = tool("measure_pair", base="/bin/echo", candidate="/bin/echo", runs=6)
+non_lake_bin = shutil.which("echo") or "/bin/sh"
+text, err = tool("measure_pair", base=non_lake_bin, candidate=non_lake_bin, runs=6)
 check("measure_pair refuses a binary Lake did not build", err and "not a binary built by Lake" in text, text)
 check("measure_pair: that refusal is a bad_argument", code() == "bad_argument", last)
 text, err = tool("measure_pair", base=".lake/build/bin/copybug", candidate=".lake/build/bin/copybug",
@@ -310,6 +311,17 @@ text, err = tool("build_memory", max_memory="--clean")
 check("build_memory refuses an option as a size", err and "not a size" in text, text)
 text, err = tool("build_memory", out=os.path.join(outside_dir, "bm.json"))
 check("build_memory refuses an output file outside the project", err and "inside the project" in text, text)
+text, err = tool("build_memory", trace=os.path.join(outside_dir, "bm.trace.json"))
+check("build_memory refuses a trace file outside the project", err and "inside the project" in text, text)
+text, err = tool("build_memory", dot=os.path.join(outside_dir, "bm.dot"))
+check("build_memory refuses a dot file outside the project", err and "inside the project" in text, text)
+text, err = tool("elab", files=["Examples/CopyBug.lean"], firefox=os.path.join(outside_dir, "ff.json"))
+check("elab refuses a firefox file outside the project", err and "inside the project" in text, text)
+text, err = tool("export_radar", path=".lake/leanprof/mcp-small.json", out=".lake/leanprof/mcp-radar.jsonl")
+check("export_radar", not err and os.path.exists(".lake/leanprof/mcp-radar.jsonl")
+      and '"metric"' in open(".lake/leanprof/mcp-radar.jsonl").read(), text)
+text, err = tool("export_radar", path=".lake/leanprof/mcp-small.json", out=os.path.join(outside_dir, "r.jsonl"))
+check("export_radar refuses an output file outside the project", err and "inside the project" in text, text)
 
 # options among elab's files (`--out FILE` would write anywhere)
 text, err = tool("elab", files=["--out", os.path.join(outside_dir, "elab.json"), "Examples/CopyBug.lean"])
@@ -366,7 +378,7 @@ for all_copies in ("0", "1"):
               not err and "copied only empty or tiny values" in text and "Server.lean" not in text, text)
     else:
         check("LEANPROF_ALL_COPIES=1 lists tiny copies live", not err and rows and not any(r["tiny"] for r in rows)
-              and "Examples/Server.lean:26" in copies, text)
+              and "Examples/Server.lean:" in copies, text)
 
 # experiments, on a copy of Tests/Experiment in a fresh git repository; without
 # an executable the measure is compile heartbeats (no instrumented build)

@@ -14,6 +14,7 @@ import LeanprofHtml
 import LeanprofLive
 import LeanprofElab
 import Leanprof.BuildMem
+import Leanprof.Interop
 
 /-!
 # `lake exe leanprof`
@@ -72,16 +73,19 @@ def commands : List (String × String × String) := [
     "a toolchain's bin/lean (Lean's own code is named and placed in the toolchain's sources).\n" ++
     "Needs samply: the one on PATH, else the one `install.sh --samply` put in leanprof's home\n" ++
     "(`leanprof doctor` says how to get it)."),
-  ("elab", "[--heartbeats] [--compact] [--why] [--max-heartbeats N] [--project | --module-glob GLOB] [--jobs N] [--counts] [--threshold N] [--no-defs] [--no-driver] [--top N] [--out FILE] [--since-last [--keep-base]] [FILE.lean...]",
+  ("elab", "[--heartbeats] [--compact | --two-pass [N]] [--why] [--max-heartbeats N] [--project [--all-files] | --module-glob GLOB] [--jobs N] [--counts] [--threshold N] [--firefox FILE] [--no-defs] [--no-driver] [--top N] [--out FILE] [--since-last [--keep-base]] [FILE.lean...]",
     "Compile cost per line and declaration: elaboration, kernel, compiler, linters, by kind of\n" ++
-    "operation, repeated work, and the definitions behind the work (what isDefEq and whnf unfolded,\n" ++
-    "instances tried, simp lemmas), each with its own file:line. --project profiles every built module of\n" ++
-    "the package in parallel (--module-glob: those matching, e.g. 'Foo.Data.*'). --counts adds Lean's exact\n" ++
-    "unfold counts (slower). --heartbeats counts\n" ++
-    "heartbeats, which are nearly the same on every run. Terms and tactics are timed by exact source range\n" ++
-    "(line:column); --compact times only those (close to plain lean). On another Lean than leanprof's,\n" ++
-    "the first run builds its driver for that Lean (seconds, once; ~/.cache/leanprof/drivers).\n" ++
-    "--no-driver elaborates with `lean --json` instead.\n" ++
+    "operation, repeated work, type-class synthesis flame tree, and the definitions behind the work\n" ++
+    "(what isDefEq and whnf unfolded, instances tried, simp lemmas), each with its own file:line.\n" ++
+    "--project profiles every built module of the package in parallel (--all-files: every .lean file in\n" ++
+    "the repo, tests and scripts included; --module-glob: those matching, e.g. 'Foo.Data.*').\n" ++
+    "--counts adds Lean's exact unfold counts (slower). --heartbeats counts heartbeats, which are nearly\n" ++
+    "the same on every run. Terms and tactics are timed by exact source range (line:column); --compact\n" ++
+    "times only those (close to plain lean). --two-pass [N] runs a fast compact pass first to rank\n" ++
+    "hotspots without tracing distortion, then re-elaborates only the top N files (default 5) with full\n" ++
+    "tracing. --firefox FILE exports a Firefox Profiler JSON (open at https://profiler.firefox.com).\n" ++
+    "On another Lean than leanprof's, the first run builds its driver for that Lean (seconds, once;\n" ++
+    "~/.cache/leanprof/drivers). --no-driver elaborates with `lean --json` instead.\n" ++
     "--why: for the costliest declarations, the causes the profile shows and a change to try (observed and\n" ++
     "suggested kept apart), with Lean's own `simp only [...]` list for each `simp` (`leanprof fix --elab` applies it).\n" ++
     "--max-heartbeats N (implies --heartbeats): list every declaration above N thousand heartbeats\n" ++
@@ -89,23 +93,26 @@ def commands : List (String × String × String) := [
     "--since-last (one file) writes the report under .lake/leanprof/onsave/, compares it with the previous\n" ++
     "--since-last profile of the file and writes the difference per declaration, with what changed inside\n" ++
     "each, next to it (FILE.delta.json); --keep-base keeps comparing with that same base."),
-  ("build-memory", "[--mem-limit SIZE] [--max-memory SIZE] [--jobs N] [--clean] [--no-imports] [--decls N] [--top N] [--out FILE] [--no-sample] [--log FILE] [FILE.lean...] [-- LAKE-TARGETS...]",
+  ("build-memory", "[--mem-limit SIZE] [--max-memory SIZE] [--jobs N] [--clean] [--no-imports] [--decls N] [--top N] [--out FILE] [--trace FILE] [--dot FILE] [--no-sample] [--log FILE] [FILE.lean...] [-- LAKE-TARGETS...]",
     "Run `lake build` with every `lean` process wrapped and report each module's peak memory\n" ++
     "(resident set; on macOS also the footprint), split into its imports (lean on the module's header\n" ++
-    "alone) and its own elaboration, which modules ran at the same time and the largest sum of their\n" ++
-    "peaks. --mem-limit SIZE (8G, 512M) flags modules near it and gives the most jobs whose heaviest\n" ++
-    "modules fit under it; --jobs N runs Lake with N jobs (LEAN_NUM_THREADS for Lake only).\n" ++
-    "--max-memory SIZE exits 1 when a module's peak is above it (a CI budget). Only modules Lake\n" ++
-    "compiles are measured: --clean removes .lake/build first. --decls N (or FILE.lean...) elaborates\n" ++
-    "the N heaviest modules serially and shows the commands during which memory peaked (approximate).\n" ++
+    "alone) and its own elaboration, which modules ran at the same time, the build's critical path,\n" ++
+    "rebuild impact per module, and simulated parallel scaling (-j). --mem-limit SIZE (8G, 512M) flags\n" ++
+    "modules near it and gives the most jobs (worst-case and DAG-aware) that fit under it; --jobs N\n" ++
+    "runs Lake with N jobs (LEAN_NUM_THREADS for Lake only). --max-memory SIZE exits 1 when a module's\n" ++
+    "peak is above it (a CI budget). --trace FILE writes a Perfetto/Chrome trace timeline of the build;\n" ++
+    "--dot FILE writes a transitively-reduced Graphviz DOT dependency graph. Only modules Lake compiles\n" ++
+    "are measured: --clean removes .lake/build first. --decls N (or FILE.lean...) elaborates the N\n" ++
+    "heaviest modules serially and shows the commands during which memory peaked (approximate).\n" ++
     "Writes .lake/leanprof/build-memory.json (--out FILE)."),
   ("compare", "[--threshold PCT] [--min-ms MS] [--explain NEW_EXPLAIN.json] [--json] BASE.json NEW.json",
     "Exit 1 on a regression: more copies, more allocations in total (when both reports counted\n" ++
     "them), changed call counts, compile heartbeats up by more than 1% and 1,000, or a scope slower\n" ++
-    "by more than PCT% (default 10) and MS ms (default 1). For each declaration that got more\n" ++
-    "expensive, what changed inside it (definitions unfolded, instances, simp lemmas, repeated work,\n" ++
-    "`--counts` counters); --explain names explain's cause for each copy site that copies more.\n" ++
-    "--json prints the comparison as JSON instead (schemas/compare.schema.json); the exit code is the same."),
+    "by more than PCT% (default 10) and MS ms (default 1). Also auto-detects and compares two\n" ++
+    "LeanBench JSON files. For each declaration that got more expensive, what changed inside it\n" ++
+    "(definitions unfolded, instances, simp lemmas, repeated work, `--counts` counters); --explain\n" ++
+    "names explain's cause for each copy site that copies more. --json prints the comparison as JSON\n" ++
+    "instead (schemas/compare.schema.json); the exit code is the same."),
   ("measure", "[--runs N] [--warmup N] [--scope NAME] [--heartbeats-files F.lean...] [--check-output FILE] [--ignore-lines TEXT]... [--no-allocs] [--core] [--no-deps] [--out FILE] EXE [-- ARGS...]",
     "Run EXE N times (default 5) with probes and write one summary: time spread, copies,\n" ++
     "allocations (unless --no-allocs), calls, compile heartbeats, exit code and an output hash.\n" ++
@@ -114,7 +121,7 @@ def commands : List (String × String × String) := [
     "--scope NAME times only the `profile! \"NAME\"` scope (its total per run), not the whole process.\n" ++
     "--ignore-lines TEXT leaves stdout's lines containing TEXT out of its hash (a benchmark's own timings).\n" ++
     "For `judge` and autoresearch loops."),
-  ("measure-pair", "(--base BIN --candidate BIN [--base-cwd DIR] | --base-rev REV --exe NAME [--candidate BIN]) [--candidate-cwd DIR] [--runs N] [--fixed] [--min-change PCT] [--scope NAME [--repeat N [--repeat-stat fastest|median]]] [--warmup N] [--check-output FILE] [--ignore-lines TEXT]... [--out FILE] [-- ARGS...]",
+  ("measure-pair", "(--base BIN --candidate BIN [--base-cwd DIR] | --base-rev REV --exe NAME [--candidate BIN]) [--candidate-cwd DIR] [--runs N] [--fixed] [--min-change PCT] [--scope NAME | --scopes A,B,... [--repeat N [--repeat-stat fastest|median]]] [--warmup N] [--check-output FILE] [--ignore-lines TEXT]... [--out FILE] [-- ARGS...]",
     "Measure two prebuilt binaries in alternating AB/BA order (1 warmup pair), stopping as soon as the\n" ++
     "time verdict is settled: slower or faster by more than PCT% (default 1), or within ±PCT%; at most N\n" ++
     "pairs (default 30), looking after 6, 8, 10, ... pairs (a group-sequential sign test: each of these\n" ++
@@ -139,7 +146,7 @@ def commands : List (String × String × String) := [
     "(insufficient_evidence) and from a measurement that cannot be judged (incompatible, measurement_failed).\n" ++
     "Summaries measured with another Lean version or on another platform are incompatible (their provenance says so);\n" ++
     "--allow-incompatible judges them anyway, and the verdict says so."),
-  ("report-md", "[--fail-on copies,allocs,calls,heartbeats|none] [--max-heartbeats N] [--title T] [--threshold PCT] [--min-ms MS] [--top N] [--explain NEW_EXPLAIN.json] [--max-chars N] BASE.json NEW.json [BASE_ELAB.json NEW_ELAB.json]",
+  ("report-md", "[--fail-on copies,allocs,calls,heartbeats|none] [--max-heartbeats N] [--leanbench BASE.json NEW.json] [--title T] [--threshold PCT] [--min-ms MS] [--top N] [--explain NEW_EXPLAIN.json] [--max-chars N] BASE.json NEW.json [BASE_ELAB.json NEW_ELAB.json]",
     "Markdown summary of two `run --json` reports (and optionally two `elab --heartbeats` reports), for a\n" ++
     "pull-request comment: copies, allocations, calls, compile heartbeats and time, base against head,\n" ++
     "with pass/fail per exact metric, and why each regressed declaration or copy site got worse (as\n" ++
@@ -196,17 +203,23 @@ def commands : List (String × String × String) := [
     "A KEEP becomes the base; from the working tree it is committed on the current branch with the evidence\n" ++
     "in the message (--no-commit: not), a commit gets a git note (refs/notes/leanprof-experiments).\n" ++
     "`finish` runs the held-out cases on the final base and removes the worktrees; exit 1 if they differ."),
-  ("html", "[-o FILE] [--trace FILE] [--profile FILE] [--threshold PCT] [--min-ms MS] [--context N] [--title T] [--ranges N] [--keep N] [REPORT.json...]",
-    "One self-contained HTML page (no network) from reports (default: report.json, elab.json and\n" ++
-    "measure.json in .lake/leanprof/), written to .lake/leanprof/report.html unless -o is given:\n" ++
-    "summary, flame graph, sortable tables, source lines with hints, and a comparison when given\n" ++
-    "two reports of a kind (base, then new; regressions as `compare` counts them). The flame graph\n" ++
-    "of a sampled report reads samply's profile next to it (or --profile FILE); for a run report,\n" ++
-    "pass the timeline of `run --trace FILE` as --trace FILE. A compile-time report (elab.json) opens\n" ++
-    "on a drill-down: project, folder, module, declaration, term or tactic, each with repeated work and\n" ++
-    "the definitions behind the work, compared level by level with a base; --ranges N keeps the N\n" ++
-    "costliest term and tactic ranges (default 2000), --keep N the N costliest repeated operations and\n" ++
-    "definitions, and the operations inside the N costliest declarations (default 3000)."),
+  ("html", "[-o FILE | --site DIR] [--trace FILE] [--profile FILE] [--threshold PCT] [--min-ms MS] [--context N] [--title T] [--ranges N] [--keep N] [REPORT.json...]",
+    "One self-contained HTML page (no network) from reports (default: report.json, elab.json,\n" ++
+    "measure.json and build-memory.json in .lake/leanprof/), written to .lake/leanprof/report.html\n" ++
+    "unless -o is given; or --site DIR writes a chunked static site (index.html + lazy-loaded\n" ++
+    "modules/*.json) that scales to thousands of modules (e.g., all of Mathlib).\n" ++
+    "Includes summary, flame graph, sortable tables, source lines with hints, and a comparison when\n" ++
+    "given two reports of a kind (base, then new; regressions as `compare` counts them). The flame\n" ++
+    "graph of a sampled report reads samply's profile next to it (or --profile FILE); for a run\n" ++
+    "report, pass the timeline of `run --trace FILE` as --trace FILE. A compile-time report\n" ++
+    "(elab.json) opens on a drill-down: project, folder, module, declaration, term or tactic, each\n" ++
+    "with repeated work and the definitions behind the work, compared level by level with a base;\n" ++
+    "--ranges N keeps the N costliest term and tactic ranges (default 2000), --keep N the N costliest\n" ++
+    "repeated operations and definitions, and the operations inside the N costliest declarations (default 3000)."),
+  ("export-radar", "[--prefix NAME] [--top N] [--out FILE] [REPORT.json...]",
+    "Export leanprof reports (run, sample, measure, elab, build-memory) or LeanBench JSON files as\n" ++
+    "`leanprover/radar` JSONL (`measurements.jsonl`). Defaults to reports in .lake/leanprof/ and\n" ++
+    "writes to stdout unless --out FILE is given."),
   ("top", "[--interval MS] [--rows N] [--frames N] [--plain] [--flight DIR] [--slow-ms MS] [run options] EXE [-- ARGS...] | --attach FILE | --pid PID",
     "Run EXE with probes (as `run`) and show it live, refreshed like top: hottest scopes, copy sites,\n" ++
     "allocation sites, tasks and waits with rates per second, memory, CPU and what each thread is inside.\n" ++
@@ -233,7 +246,7 @@ def summary : String → String
   | "stat" => "one-screen summary: time, peak memory, allocations, copies, frees, tasks, top scopes"
   | "sample" => "sample a program with samply: CPU per Lean declaration, no probes"
   | "elab" => "compile cost per line and declaration, repeated work, exact heartbeats"
-  | "build-memory" => "peak memory of each module in a real lake build, and how many jobs fit a memory limit"
+  | "build-memory" => "peak memory, critical path, rebuild impact and -j scaling of a real lake build"
   | "compare" => "compare two reports, exit 1 on regressions (for CI)"
   | "measure" => "run a program several times into one summary (for judge / autoresearch)"
   | "measure-pair" => "interleave two prebuilt binaries for paired timing and correctness checks"
@@ -243,6 +256,7 @@ def summary : String → String
   | "experiment" => "start an experiment, try candidates (KEEP/DISCARD/INCONCLUSIVE with evidence), finish on held-out inputs"
   | "fix" => "apply explain's fix on a new branch, test, measure and judge it; commit KEEPs with the evidence"
   | "html" => "one self-contained HTML report: flame graph, tables, source, comparison"
+  | "export-radar" => "export leanprof or LeanBench reports as leanprover/radar JSONL"
   | "top" => "live view of a running program: hot scopes, copies, allocations, tasks, per second"
   | "dump" => "write a running program's last seconds to a Perfetto trace (flight recorder)"
   | "mcp" => "MCP server on stdio: profiling tools for AI agents"
@@ -1148,14 +1162,15 @@ def loadFindings (path : Option String) : IO (Option (Array Leanprof.Regress.Fin
 def compare (argv : List String) : IO UInt32 := do
   let json := argv.contains "--json"
   let argv := argv.filter (· != "--json")
-  let rec parse (thr minMs : Float) (ex : Option String) (files : List String) :
-      List String → Except String (Float × Float × Option String × List String)
+  let rec parse (thr : Float) (minMs : Option Float) (ex : Option String) (files : List String) :
+      List String → Except String (Float × Option Float × Option String × List String)
     | [] => .ok (thr, minMs, ex, files.reverse)
     | "--threshold" :: v :: rest => parse (v.toNat!.toFloat) minMs ex files rest
-    | "--min-ms" :: v :: rest => parse thr (v.toNat!.toFloat) ex files rest
+    | "--min-ms" :: v :: rest => parse thr (some v.toNat!.toFloat) ex files rest
     | "--explain" :: v :: rest => parse thr minMs (some v) files rest
     | a :: rest => parse thr minMs ex (a :: files) rest
-  let (thr, minMs, explainPath, files) ← IO.ofExcept (parse 10 1 none [] argv)
+  let (thr, minMsOpt, explainPath, files) ← IO.ofExcept (parse 10 none none [] argv)
+  let minMs := minMsOpt.getD 1
   -- --json: the same comparison as rows (schemas/compare.schema.json), no text
   let say (l : String) : IO Unit := unless json do IO.println l
   let scopeRows ← IO.mkRef (#[] : Array Json)
@@ -1164,12 +1179,28 @@ def compare (argv : List String) : IO UInt32 := do
   let notes ← IO.mkRef (#[] : Array String)
   let optF (x : Option Float) : Json := match x with | some v => toJson v | none => Json.null
   let [basePath, newPath] := files | throw <| IO.userError (usageFor "compare")
+  let bjRaw ← IO.ofExcept (Json.parse (← IO.FS.readFile basePath))
+  let njRaw ← IO.ofExcept (Json.parse (← IO.FS.readFile newPath))
+  if Leanprof.Interop.isLeanBenchJson bjRaw && Leanprof.Interop.isLeanBenchJson njRaw then
+    let lbMinNs := (minMsOpt.getD 0) * 1e6
+    let (diffs, regressed) := Leanprof.Interop.compareLeanBench bjRaw njRaw thr lbMinNs
+    if json then
+      IO.println (Json.mkObj [
+        ("leanprof", Json.str "compare"), ("kind", Json.str "leanbench"),
+        ("base", Json.str basePath), ("new", Json.str newPath),
+        ("threshold_pct", toJson thr), ("min_ms", toJson minMs),
+        ("regressed", Json.bool regressed),
+        ("benchmarks", Json.arr (diffs.map fun d => Json.mkObj [
+          ("name", Json.str d.name), ("base_ns", toJson d.baseNs), ("new_ns", toJson d.newNs),
+          ("change_pct", toJson d.pct), ("status", Json.str d.status)]))]).pretty
+    else
+      IO.println (Leanprof.Interop.formatLeanBenchCompare diffs thr)
+    return if regressed then 1 else 0
   let base ← loadReport basePath
   let new ← loadReport newPath
   let findings ← loadFindings explainPath
   -- reports of another Lean version or platform are not of the same code: said first
-  let (provCheck, refusals, provWarnings) := Leanprof.Contract.provenanceCheck
-    (← IO.ofExcept (Json.parse (← IO.FS.readFile basePath))) (← IO.ofExcept (Json.parse (← IO.FS.readFile newPath)))
+  let (provCheck, refusals, provWarnings) := Leanprof.Contract.provenanceCheck bjRaw njRaw
   for w in refusals ++ provWarnings do
     say s!"warning: {w}{if refusals.contains w then " (the reports may not be comparable)" else ""}"
     notes.modify (·.push w)
@@ -1823,6 +1854,34 @@ def parseDecimal? (t : String) : Option Float :=
 from a machine running more jobs than it has CPUs is not trustworthy. -/
 @[extern "leanprof_cli_loadavg"] opaque cliLoadAvg : IO Float
 
+/-- Run `cmd args` with `extraEnv` (`"K=V"` to set, `"K"` to unset), capturing stdout/stderr
+to `outPath`/`errPath` and counting Linux user-space hardware instructions and cycles via
+`perf_event_open` (returns `(exitCode, instructions, cycles)`; 0 when unavailable). -/
+@[extern "leanprof_cli_perf_run"]
+opaque perfRunRaw (cmd : String) (args extraEnv : Array String) (cwd outPath errPath : String) :
+    IO (UInt32 × UInt64 × UInt64)
+
+/-- Run a child process, counting Linux hardware instructions/cycles via `perf_event_open`
+when running on Linux, else falling back to `guardedOutput`. -/
+def runWithHardware (cmd : String) (args : Array String) (env : Array (String × Option String))
+    (cwd : Option FilePath := none) : IO (IO.Process.Output × Option Nat × Option Nat) := do
+  if System.Platform.isOSX || System.Platform.isWindows then
+    return (← guardedOutput { cmd, args, cwd, env, stdin := .null }, none, none)
+  guardSignals 0
+  let pid ← IO.Process.getPID
+  let outPath : FilePath := s!"/tmp/leanprof-perf-out-{pid}.tmp"
+  let errPath : FilePath := s!"/tmp/leanprof-perf-err-{pid}.tmp"
+  let envArr := env.map fun (k, v?) => match v? with | some v => s!"{k}={v}" | none => k
+  let cwdStr := (cwd.map (·.toString)).getD ""
+  let (code, ins, cyc) ← perfRunRaw cmd args envArr cwdStr outPath.toString errPath.toString
+  let stdout ← try IO.FS.readFile outPath catch _ => pure ""
+  let stderr ← try IO.FS.readFile errPath catch _ => pure ""
+  try IO.FS.removeFile outPath catch _ => pure ()
+  try IO.FS.removeFile errPath catch _ => pure ()
+  return ({ exitCode := code, stdout, stderr },
+    if ins > 0 then some ins.toNat else none,
+    if cyc > 0 then some cyc.toNat else none)
+
 /-- The 1-minute load average, read in process. -/
 def loadNow : IO (Option Float) := do
   let l ← cliLoadAvg
@@ -1867,6 +1926,8 @@ def measureCmd (argv : List String) : IO UInt32 := do
     else pure #[]
   let env := (← lakeRunEnv) ++ #[("LEANPROF_QUIET", some "1"), ("LEANPROF_JSON", some reportPath.toString)] ++ coreDir
   let mut times : Array Nat := #[]
+  let mut instrRuns : Array Nat := #[]
+  let mut cycleRuns : Array Nat := #[]
   let mut hashes : Array String := #[]
   let mut codes : Array UInt32 := #[]
   let mut reports : Array Report := #[]
@@ -1882,10 +1943,12 @@ def measureCmd (argv : List String) : IO UInt32 := do
       -- a signal between two runs: no next run
       checkInterrupted
       let t0 ← IO.monoNanosNow
-      let out ← guardedOutput { cmd := (exePath exe).toString, args := o.args, env, stdin := .null }
+      let (out, ins?, cyc?) ← runWithHardware (exePath exe).toString o.args env
       let t1 ← IO.monoNanosNow
       checkInterrupted
       if i < o.warmup then continue
+      if let some ins := ins? then instrRuns := instrRuns.push ins
+      if let some cyc := cyc? then cycleRuns := cycleRuns.push cyc
       let report ← if ← reportPath.pathExists then loadReport reportPath.toString else pure {}
       -- --scope: the scope's own total, without start-up and setup
       times := times.push <| ← match o.scope with
@@ -1980,12 +2043,22 @@ def measureCmd (argv : List String) : IO UInt32 := do
       | none => Json.null),
     ("heartbeats", match hb with
       | some xs => keyedArr "heartbeats" (xs.map fun (k, t) => (k, toJson t))
-      | none => Json.null)]
+      | none => Json.null),
+    ("hardware", if instrRuns.size == o.runs && !instrRuns.isEmpty then
+        Json.mkObj [
+          ("instructions_median", toJson (median instrRuns)),
+          ("instructions_min", toJson (instrRuns.foldl min instrRuns[0]!)),
+          ("instructions_max", toJson (instrRuns.foldl max 0)),
+          ("instructions_runs", toJson instrRuns),
+          ("cycles_median", if cycleRuns.size == o.runs && !cycleRuns.isEmpty then toJson (median cycleRuns) else Json.null)]
+      else Json.null)]
   if let some d := (o.out : FilePath).parent then
     if !d.toString.isEmpty then IO.FS.createDirAll d
   IO.FS.writeFile o.out (summary.pretty ++ "\n")
   IO.println s!"\nleanprof measure: {exe}, {o.runs} runs"
   IO.println s!"  time     {match o.scope with | some s => s!"scope {s}: " | none => ""}median {fmtMs (median times).toFloat}, min {fmtMs (times.foldl min times[0]!).toFloat}, max {fmtMs (times.foldl max 0).toFloat}, mean {fmtMs mean} ± {fmtMs stddev}"
+  if instrRuns.size == o.runs && !instrRuns.isEmpty then
+    IO.println s!"  instr    median {groupDigits (median instrRuns)} (min {groupDigits (instrRuns.foldl min instrRuns[0]!)}, max {groupDigits (instrRuns.foldl max 0)}){if cycleRuns.size == o.runs && !cycleRuns.isEmpty then s!", cycles median {groupDigits (median cycleRuns)}" else ""}"
   if smallRuns > 0 then
     IO.println s!"  warning  the scope's time was too small to measure (below leanprof's probe cost) in {smallRuns} of {o.runs} runs: judge will not use time"
   if let (some l, some c) := (loadMax, cpus) then
@@ -2013,6 +2086,8 @@ structure PairOpts where
   warmup : Nat := 1
   /-- time only what `Leanprof.bench NAME` reports, not the whole process -/
   scope : Option String := none
+  /-- multiple named `Leanprof.bench` scopes timed together in one session (`--scopes A,B` or repeated `--scope`) -/
+  scopes : Array String := #[]
   /-- with `--scope`: repetitions of the region in each run (opt-in; the
   region must be repeatable) -/
   repeats : Option Nat := none
@@ -2039,7 +2114,15 @@ partial def parsePair (o : PairOpts) : List String → Except String PairOpts
     if t.isEmpty then .error "--ignore-lines needs a text" else parsePair {o with ignoreLines := o.ignoreLines.push t} rest
   | "--scope" :: x :: rest =>
     if x.isEmpty || x.any (fun c => c == '\t' || c == '\n') then .error "--scope needs a name without tabs or newlines"
-    else parsePair {o with scope := some x} rest
+    else
+      let scs := if o.scopes.contains x then o.scopes else o.scopes.push x
+      parsePair {o with scope := o.scope.orElse (fun _ => some x), scopes := scs} rest
+  | "--scopes" :: x :: rest =>
+    let names := (x.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+    if names.isEmpty then .error "--scopes needs one or more comma-separated scope names"
+    else
+      let scs := names.foldl (fun acc n => if acc.contains n then acc else acc.push n) o.scopes
+      parsePair {o with scope := o.scope.orElse (fun _ => names.head?), scopes := scs} rest
   | "--fixed" :: rest => parsePair {o with fixed := true} rest
   | "--base-rev" :: x :: rest => parsePair {o with baseRev := some x} rest
   | "--exe" :: x :: rest =>
@@ -2185,6 +2268,10 @@ def measurePairCmd (argv : List String) : IO UInt32 := do
   let mut samples : Array Json := #[]
   let mut loads : Array Json := #[]
   let mut changes : Array Float := #[]
+  -- Multi-scope support: track per-scope paired changes and samples when > 1 scope is requested
+  let multiScopes := o.scopes.size > 1
+  let mut scopeChanges : Std.HashMap String (Array Float) := {}
+  let mut scopeSamples : Std.HashMap String (Array Json) := {}
   -- each side as `lake exe` would run it in its own directory (both at once:
   -- `lake env` takes about 0.1 s)
   let envTasks ← dirs.mapM fun d => IO.asTask (lakeRunEnv (some d))
@@ -2206,6 +2293,7 @@ def measurePairCmd (argv : List String) : IO UInt32 := do
     for pair in [:count] do
       if stopped then break
       let mut times : Array Nat := #[0, 0]
+      let mut pairScopeTimes : Std.HashMap String (Array Nat) := {}
       for offset in [:2] do
         let side := (pair + offset) % 2
         let checked := o.checkOutput.map fun p => dirs[side]! / p
@@ -2216,21 +2304,24 @@ def measurePairCmd (argv : List String) : IO UInt32 := do
           if ← benchFile.pathExists then IO.FS.removeFile benchFile
         let t0 ← IO.monoNanosNow
         let sideEnv := lakeEnvs[side]! ++ env
-        let result ← guardedOutput { cmd := binaries[side]!.toString, args := o.args, cwd := some dirs[side]!, env := sideEnv, stdin := .null }
+        let (result, ins?, cyc?) ← runWithHardware binaries[side]!.toString o.args sideEnv (cwd := some dirs[side]!)
         let elapsed := (← IO.monoNanosNow) - t0
         checkInterrupted
+        let readScope (s : String) : IO (Nat × Array Nat) := do
+          let reps ← benchReps benchFile s
+          let some t := if reps.isEmpty then none else
+              if o.median then some (median reps) else reps.foldl (fun m v => some (match m with | some a => Nat.min a v | none => v)) none
+            | throw <| IO.userError (s!"{binaries[side]!} did not report scope {s}: wrap the region in " ++
+                s!"`Leanprof.bench \"{s}\" fun _ => ...`, or append `{s}<TAB>NANOSECONDS` lines to $LEANPROF_BENCH_OUT" ++
+                (if result.exitCode != 0 then s!" (it exited with {result.exitCode}: {result.stderr})" else ""))
+          return (Nat.max t 1, reps)
         let (timed, reps) ← match o.scope with
           | none => pure (elapsed, #[])
-          | some s => do
-            let reps ← benchReps benchFile s
-            let some t := if reps.isEmpty then none else
-                if o.median then some (median reps) else reps.foldl (fun m v => some (match m with | some a => Nat.min a v | none => v)) none
-              | throw <| IO.userError (s!"{binaries[side]!} did not report scope {s}: wrap the region in " ++
-                  s!"`Leanprof.bench \"{s}\" fun _ => ...`, or append `{s}<TAB>NANOSECONDS` lines to $LEANPROF_BENCH_OUT" ++
-                  (if result.exitCode != 0 then s!" (it exited with {result.exitCode}: {result.stderr})" else ""))
-            pure (Nat.max t 1, reps)
+          | some s => readScope s
         if phase == 0 then
           if result.exitCode != 0 then throw <| IO.userError s!"warmup failed for {binaries[side]!}: {result.stderr}"
+          if multiScopes then
+            for s in o.scopes do discard <| readScope s
           continue
         times := times.set! side timed
         let present ← match checked with
@@ -2239,14 +2330,23 @@ def measurePairCmd (argv : List String) : IO UInt32 := do
         let output ← match checked with
           | some p => if present then pure (fnv1a (← IO.FS.readBinFile p)) else pure "missing"
           | none => pure (fnv1a (dropLines o.ignoreLines result.stdout).toUTF8)
-        samples := samples.push <| Json.mkObj ([
+        let mkSample (t : Nat) (rs : Array Nat) := Json.mkObj ([
           ("pair", toJson pair), ("side", Json.str (if side == 0 then "base" else "candidate")),
-          ("time_ns", toJson timed), ("exit_code", toJson result.exitCode.toNat),
+          ("time_ns", toJson t), ("exit_code", toJson result.exitCode.toNat),
           ("stdout_hash", Json.str (fnv1a (dropLines o.ignoreLines result.stdout).toUTF8)),
           ("stderr_hash", Json.str (fnv1a result.stderr.toUTF8)),
           ("output_hash", Json.str output), ("output_present", Json.bool present)] ++
+          (match ins? with | some v => [("instructions", toJson v)] | none => []) ++
+          (match cyc? with | some v => [("cycles", toJson v)] | none => []) ++
           (if o.scope.isSome then [("process_ns", toJson elapsed)] else []) ++
-          (if reps.size > 1 then [("reps_ns", toJson reps)] else []))
+          (if rs.size > 1 then [("reps_ns", toJson rs)] else []))
+        samples := samples.push (mkSample timed reps)
+        if multiScopes then
+          for s in o.scopes do
+            let (st, srs) ← readScope s
+            let arr2 := (pairScopeTimes.getD s #[0, 0]).set! side st
+            pairScopeTimes := pairScopeTimes.insert s arr2
+            scopeSamples := scopeSamples.insert s ((scopeSamples.getD s #[]).push (mkSample st srs))
       let load ← loadNow
       maxLoad := match maxLoad, load with
         | some a, some b => some (max a b)
@@ -2254,7 +2354,15 @@ def measurePairCmd (argv : List String) : IO UInt32 := do
       if phase == 1 then
         loads := loads.push (match load with | some v => toJson v | none => Json.null)
         changes := changes.push ((times[1]!.toFloat / times[0]!.toFloat - 1) * 100)
-        stopped := Leanprof.Judge.seqStop design bounds changes o.minChange
+        if multiScopes then
+          for s in o.scopes do
+            let arr2 := pairScopeTimes.getD s #[1, 1]
+            let ch := (arr2[1]!.toFloat / arr2[0]!.toFloat - 1) * 100
+            scopeChanges := scopeChanges.insert s ((scopeChanges.getD s #[]).push ch)
+          stopped := o.scopes.all fun s =>
+            Leanprof.Judge.seqStop design bounds (scopeChanges.getD s #[]) o.minChange
+        else
+          stopped := Leanprof.Judge.seqStop design bounds changes o.minChange
   if o.scope.isSome then
     if ← benchFile.pathExists then IO.FS.removeFile benchFile
   let overloaded := match maxLoad, cpus with | some l, some c => l > c.toFloat | _, _ => false
@@ -2282,11 +2390,25 @@ def measurePairCmd (argv : List String) : IO UInt32 := do
       ("load_avg_1m", match maxLoad with | some v => toJson v | none => Json.null),
       ("cpus", match cpus with | some v => toJson v | none => Json.null),
       ("pair_loads", Json.arr loads)])]
+  let mut benchEntries : Array Json := #[]
+  if multiScopes then
+    for s in o.scopes do
+      let sj := (j.setObjVal! "scope" (Json.str s)).setObjVal! "samples" (Json.arr (scopeSamples.getD s #[]))
+      let sv ← IO.ofExcept (Leanprof.Judge.judgePaired sj o.minChange)
+      benchEntries := benchEntries.push (Json.mkObj ([("scope", Json.str s), ("samples", Json.arr (scopeSamples.getD s #[]))] ++ sv.json))
+  let j := if multiScopes then j.setObjVal! "benchmarks" (Json.arr benchEntries) else j
   if let some dir := (o.out : FilePath).parent then IO.FS.createDirAll dir
   IO.FS.writeFile o.out (j.pretty ++ "\n")
   let how := if o.fixed then "" else s!" (stops when settled, at most {o.runs})"
   IO.println s!"leanprof measure-pair: {changes.size} pairs{how}, alternating AB/BA; written to {o.out}"
-  IO.print (← IO.ofExcept (Leanprof.Judge.judgePaired j o.minChange)).render
+  if multiScopes then
+    for s in o.scopes do
+      let sj := (j.setObjVal! "scope" (Json.str s)).setObjVal! "samples" (Json.arr (scopeSamples.getD s #[]))
+      let sv ← IO.ofExcept (Leanprof.Judge.judgePaired sj o.minChange)
+      IO.println s!"\n  -- benchmark: {s} --"
+      IO.print sv.render
+  else
+    IO.print (← IO.ofExcept (Leanprof.Judge.judgePaired j o.minChange)).render
   -- Like measure, collection succeeds even when the candidate is discarded.
   return 0
 
@@ -2436,6 +2558,8 @@ structure MdOpts where
   maxChars : Nat := 60000
   /-- `--max-heartbeats N`: fail when a declaration of the head costs more than N thousand heartbeats. -/
   maxHeartbeats : Option Nat := none
+  /-- `--leanbench BASE.json NEW.json`: also include a LeanBench comparison table in the comment. -/
+  leanbench : Option (String × String) := none
 
 def mdMetricIds : List String := ["copies", "allocs", "calls", "heartbeats"]
 
@@ -2456,6 +2580,7 @@ partial def parseReportMd (o : MdOpts) : List String → Except String MdOpts
   | "--max-heartbeats" :: v :: rest => match v.toNat? with
     | some n => parseReportMd { o with maxHeartbeats := some n } rest
     | none => .error s!"--max-heartbeats needs a number (maxHeartbeats' unit, 1,000 heartbeats), not {v}"
+  | "--leanbench" :: b :: n :: rest => parseReportMd { o with leanbench := some (b, n) } rest
   | a :: rest =>
     if a.startsWith "--" then .error s!"unknown option {a}"
     else parseReportMd { o with files := o.files.push a } rest
@@ -2680,7 +2805,13 @@ def reportMd (argv : List String) : IO UInt32 := do
   if dropped > 0 then
     shown := shown.push s!"_{dropped} more {if dropped == 1 then "explanation" else "explanations"} not shown (comment size limit); `leanprof compare` prints all of them._"
   let whyLines := shown.toList.flatMap fun w => ["", w]
-  let final := out.toList.take introEnd ++ whyLines ++ out.toList.drop introEnd
+  let mut lbLines : List String := []
+  if let some (lbBase, lbNew) := o.leanbench then
+    let bj ← IO.ofExcept (Json.parse (← IO.FS.readFile lbBase))
+    let nj ← IO.ofExcept (Json.parse (← IO.FS.readFile lbNew))
+    let (diffs, _) := Leanprof.Interop.compareLeanBench bj nj o.threshold (o.minMs * 1e6)
+    lbLines := ["", Leanprof.Interop.leanBenchMarkdown diffs o.threshold]
+  let final := out.toList.take introEnd ++ whyLines ++ out.toList.drop introEnd ++ lbLines
   IO.println ("\n".intercalate final)
   return if failed.isEmpty && !overBudget then 0 else 1
 
@@ -3243,6 +3374,7 @@ def dispatchCmd (argv : List String) : IO UInt32 := do
     Leanprof.Experiment.experimentCmd rest fun args cwd => do
       Leanprof.Fix.capture (← IO.appPath).toString args #[("LEANPROF_QUIET", some "1")] (cwd := some cwd)
   | "html" :: rest => LeanprofHtml.htmlCmd (usageFor "html") rest
+  | "export-radar" :: rest => Leanprof.Interop.exportRadarCmd rest
   | "top" :: rest => LeanprofLive.topCmd rest
   | "dump" :: rest => LeanprofLive.dumpCmd rest
   | "mcp" :: rest => LeanprofLive.mcpCmd rest

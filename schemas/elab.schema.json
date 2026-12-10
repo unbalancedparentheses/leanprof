@@ -59,6 +59,10 @@
           },
           "lint_ns": {
             "type": "number"
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "required": [
@@ -235,6 +239,66 @@
     },
     "counts": {
       "type": "boolean"
+    },
+    "tc_tree": {
+      "description": "Merged type-class synthesis call tree (`Meta.synthInstance` / `.apply`), with failed backtracking cost (`fv`).",
+      "type": "object",
+      "required": [
+        "n",
+        "v"
+      ],
+      "properties": {
+        "n": {
+          "type": "string"
+        },
+        "v": {
+          "type": "number"
+        },
+        "fv": {
+          "type": "number"
+        },
+        "calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fails": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "c": {
+          "type": "array"
+        }
+      }
+    },
+    "two_pass": {
+      "description": "Metadata from `--two-pass [N]`: fast compact ranking pass followed by full trace on the top N files.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "pass1_files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pass2_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "pass1_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pass2_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pass1_ranking": {
+          "type": "array"
+        }
+      }
     },
     "timing": {
       "type": "object",

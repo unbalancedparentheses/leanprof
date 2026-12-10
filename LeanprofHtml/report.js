@@ -116,9 +116,19 @@ if (run) {
   }
   for (const [p, e] of allocs) addHint(p, "▲ " + fN(e.n) + " allocs · " + fBytes(e.b), "allocations by compiled code of this declaration", "alloc");
 }
-if (elab) {
+function addElabHintsFor(scopes, ranges, clearFile) {
+  if (!elab) return;
+  if (clearFile) {
+    const prefix = clearFile + ":";
+    for (const [k, hs] of hints) {
+      if (k.startsWith(prefix)) {
+        const kept = hs.filter((x) => x.cls !== "compile");
+        if (kept.length) hints.set(k, kept); else hints.delete(k);
+      }
+    }
+  }
   const f = fAmt(elab), best = new Map();
-  for (const s of arr(elab.data, "scopes")) {
+  for (const s of scopes) {
     if (!isPos(s.pos)) continue;
     const t = num(s, "total_ns");
     const ops = arr(s, "top").map((o) => "\n  " + f(num(o, "amount")) + "  " + o.op).join("");
@@ -129,7 +139,7 @@ if (elab) {
   }
   // terms and tactics by exact source range (elab with its driver), in the hint of their line
   const byLine = new Map();
-  for (const r of arr(elab.data, "ranges")) {
+  for (const r of ranges) {
     if (!isPos(r.pos)) continue;
     if (!byLine.has(r.pos)) byLine.set(r.pos, []);
     byLine.get(r.pos).push(r);
@@ -143,6 +153,38 @@ if (elab) {
     else best.set(p, { t: num(rs[0], "amount"), label: "⚙ " + f(num(rs[0], "amount")), tip: list });
   }
   for (const [p, b] of best) addHint(p, b.label, b.tip, "compile");
+}
+if (elab) addElabHintsFor(arr(elab.data, "scopes"), arr(elab.data, "ranges"), null);
+
+// ---------- lazy chunk loading (--site DIR) ----------
+const site = D.site && D.site.chunked ? D.site : null;
+const loadedChunks = new Map();
+const pendingChunks = new Map();
+const chunkHooks = [];
+function hasChunk(file) { return !!(site && site.files && site.files[file]); }
+function loadChunk(file) {
+  if (!hasChunk(file)) return Promise.resolve(null);
+  if (loadedChunks.has(file)) return Promise.resolve(loadedChunks.get(file));
+  if (pendingChunks.has(file)) return pendingChunks.get(file);
+  const url = (site.modules_dir || "modules") + "/" + site.files[file];
+  const p = fetch(url).then((r) => {
+    if (!r.ok) throw new Error("HTTP " + r.status + " for " + url);
+    return r.json();
+  }).then((chunk) => {
+    loadedChunks.set(file, chunk);
+    pendingChunks.delete(file);
+    if (chunk.sources && typeof chunk.sources === "object") {
+      sources[file] = Object.assign(sources[file] || {}, chunk.sources);
+    }
+    addElabHintsFor(arr(chunk, "scopes"), arr(chunk, "ranges"), file);
+    for (const fn of chunkHooks) fn(file, chunk);
+    return chunk;
+  }).catch((err) => {
+    pendingChunks.delete(file);
+    throw err;
+  });
+  pendingChunks.set(file, p);
+  return p;
 }
 
 // ---------- source ----------
@@ -172,9 +214,25 @@ function context(pos, n) {
 }
 const drawer = h("div", { id: "drawer" });
 function openSource(pos) {
+  const [file, line] = splitPos(pos);
+  const src = sources[file];
+  if ((!src || src[line] == null) && hasChunk(file) && !loadedChunks.has(file)) {
+    drawer.replaceChildren(
+      h("div", { class: "bar" }, h("b", null, pos), h("span", { class: "grow" }),
+        h("button", { onclick: () => { drawer.style.display = "none"; } }, "close")),
+      h("div", { class: "empty" }, "Loading " + file + "…"));
+    drawer.style.display = "block";
+    loadChunk(file).then(() => openSource(pos)).catch((e) => {
+      drawer.replaceChildren(
+        h("div", { class: "bar" }, h("b", null, pos), h("span", { class: "grow" }),
+          h("button", { onclick: () => { drawer.style.display = "none"; } }, "close")),
+        h("div", { class: "empty" }, "Could not load chunk for " + file + " (" + e.message + "). Serve this site over HTTP (e.g. `python3 -m http.server`)."));
+    });
+    return;
+  }
   drawer.replaceChildren(
     h("div", { class: "bar" }, h("b", null, pos), h("span", { class: "grow" }),
-      h("button", { onclick: () => { selectTab("source"); const el = document.getElementById("file-" + splitPos(pos)[0]); if (el) el.scrollIntoView(); drawer.style.display = "none"; } }, "whole file"),
+      h("button", { onclick: () => { selectTab("source"); const el = document.getElementById("file-" + file); if (el) el.scrollIntoView(); drawer.style.display = "none"; } }, "whole file"),
       h("button", { onclick: () => { drawer.style.display = "none"; } }, "close")),
     context(pos, 4));
   drawer.style.display = "block";
@@ -259,10 +317,13 @@ const flames = [];
 // direct recursion (f calling f) folded into one frame, as flame graph tools offer
 function mergeInto(a, b) {
   a.v += b.v;
+  if (b.fv != null) a.fv = (a.fv || 0) + b.fv;
+  if (b.calls != null) a.calls = (a.calls || 0) + b.calls;
+  if (b.fails != null) a.fails = (a.fails || 0) + b.fails;
   for (const c of b.c) { const e = a.c.find((x) => x.n === c.n); if (e) mergeInto(e, c); else a.c.push(c); }
 }
 function foldRecursion(n) {
-  const out = { n: n.n, v: n.v, p: n.p, k: n.k, c: [] };
+  const out = { n: n.n, v: n.v, p: n.p, k: n.k, fv: n.fv, calls: n.calls, fails: n.fails, c: [] };
   const add = (c) => {
     if (c.n === n.n) { (c.c || []).forEach(add); return; }
     const m = foldRecursion(c), e = out.c.find((x) => x.n === m.n);
@@ -291,9 +352,10 @@ function flame(orig, o) {
   const tip = document.getElementById("tip");
   function describe(n) {
     const pctAll = root.v > 0 ? n.v / root.v * 100 : 0;
+    const extra = n.calls != null ? [h("div", null, fN(n.calls) + " calls" + (n.fails ? " · " + fN(n.fails) + " failed (" + fPct(n.v > 0 ? (n.fv || 0) / n.v * 100 : 0) + " backtracking)" : ""))] : [];
     return [h("b", null, n.n), n.p ? h("div", { class: "mono" }, n.p) : null,
       h("div", null, fmt(n.v) + " · " + fPct(pctAll) + " of all" + (zoom !== root && zoom.v > 0 ? " · " + fPct(n.v / zoom.v * 100) + " of zoom" : "")),
-      h("div", null, "self " + fmt(n.self))];
+      h("div", null, "self " + fmt(n.self)), ...extra];
   }
   function draw() {
     const W = area.clientWidth || 800, ROW = 18;
@@ -321,7 +383,8 @@ function flame(orig, o) {
         if (!inner) matched += n.v;
       }
       const e = h("div", { class: "f " + cls + (m ? " match" : query ? " dim" : "") });
-      e.style.cssText = "left:" + x + "%;width:" + w + "%;top:" + row * ROW + "px;background:" + colorOf(n) + (isDark() ? ";color:#eef0f3" : "");
+      const bg = o.color ? o.color(n) : colorOf(n);
+      e.style.cssText = "left:" + x + "%;width:" + w + "%;top:" + row * ROW + "px;background:" + bg + (isDark() ? ";color:#eef0f3" : "");
       if (w * W / 100 > 28) e.textContent = n.n;
       e._n = n;
       frag.append(e);
@@ -352,7 +415,9 @@ function flame(orig, o) {
   area.addEventListener("mouseleave", () => { tip.style.display = "none"; });
   const used = new Set();
   (function walk(n) { used.add(kindOf(n)); n.c.forEach(walk); })(root);
-  const legend = h("div", { class: "legend" }, [...used].map((k) => h("span", null, h("i", { style: "background:" + colorOf({ n: "", k }) }), KINDS[k][2])));
+  const legend = o.legend
+    ? h("div", { class: "legend" }, o.legend.map(([bg, lbl]) => h("span", null, h("i", { style: "background:" + bg }), lbl)))
+    : h("div", { class: "legend" }, [...used].map((k) => h("span", null, h("i", { style: "background:" + colorOf({ n: "", k }) }), KINDS[k][2])));
   const fold = h("input", { type: "checkbox", checked: true, onchange: () => { root = fold.checked ? folded : prep(orig, null); zoom = root; draw(); } });
   const el = h("div", null, h("div", { class: "bar" }, input, found, h("span", { class: "grow" }),
     h("label", { class: "note", style: "margin:0", title: "fold f calling f into one frame" }, fold, " fold recursion"),
@@ -540,7 +605,88 @@ if (run || elab) addTab("flame", run && (run.flame || sampled) ? "Flame graph" :
     out.push(panel(sampled ? "CPU flame graph" : "Run time", note, sampled && !run.flame ? null : flame(t, { fmt: fNs })));
   }
   if (elab) out.push(panel("Compile cost", "Per file, line and phase (elaboration, kernel, compiler, linters), from " + elab.path + ".", flame(compileTree(), { fmt: fAmt(elab) })));
+  if (elab && elab.data.tc_tree) {
+    const tcColor = (n) => {
+      const ratio = n.v > 0 ? (n.fv || 0) / n.v : 0;
+      const dark = isDark();
+      if (ratio >= 0.5) return dark ? "#9b2c2c" : "#feb2b2";
+      if (ratio > 0.05) return dark ? "#975a16" : "#fbd38d";
+      return n.n && n.n.startsWith("apply ") ? (dark ? "#2c5282" : "#bee3f8") : (dark ? "#285e61" : "#b2f5ea");
+    };
+    const tcLegend = () => {
+      const dark = isDark();
+      return [[dark ? "#285e61" : "#b2f5ea", "goal (succeeded)"], [dark ? "#2c5282" : "#bee3f8", "instance apply"],
+        [dark ? "#975a16" : "#fbd38d", "partial backtracking"], [dark ? "#9b2c2c" : "#feb2b2", "failed backtracking (≥50%)"]];
+    };
+    out.push(panel("Type-class synthesis flame graph", "Hierarchical `Meta.synthInstance` and instance-application tree (FlameTC-style). Red/amber frames show failed or backtracking searches.",
+      flame(elab.data.tc_tree, { fmt: fAmt(elab), color: tcColor, legend: tcLegend() })));
+  }
   return out;
+});
+
+if (elab && arr(elab.data, "scopes").length) addTab("timeline", "Compile timeline", arr(elab.data, "scopes").length, () => {
+  const f = fAmt(elab);
+  const scopes = arr(elab.data, "scopes");
+  const allRanges = arr(elab.data, "ranges");
+  const byFile = new Map();
+  for (const s of scopes) {
+    const [file, line] = splitPos(s.pos);
+    if (!byFile.has(file)) byFile.set(file, []);
+    byFile.get(file).push(Object.assign({ _line: Number(line) || 0 }, s));
+  }
+  const files = [...byFile.keys()].sort((a, b) => {
+    const sa = sum(byFile.get(a), (x) => num(x, "total_ns"));
+    const sb = sum(byFile.get(b), (x) => num(x, "total_ns"));
+    return sb - sa;
+  });
+  let curFile = files[0];
+  const host = h("div");
+  const detail = h("div", { style: "margin-top:12px" });
+  const phaseColors = { elab: "#3182ce", kernel: "#d69e2e", compile: "#38a169", lint: "#805ad5" };
+  function showDecl(s) {
+    const [file, line] = splitPos(s.pos);
+    const declRanges = allRanges.filter((r) => {
+      const [rf, rl] = splitPos(r.pos);
+      return rf === file && Number(rl) >= Number(line);
+    }).slice(0, 40);
+    detail.replaceChildren(panel("Selected declaration: " + (s.name || s.pos),
+      f(num(s, "total_ns")) + " total (elab " + f(num(s, "elab_ns")) + " · kernel " + f(num(s, "kernel_ns")) + " · compile " + f(num(s, "compile_ns")) + " · lint " + f(num(s, "lint_ns")) + ")",
+      h("div", { style: "margin-bottom:8px" }, posLink(s.pos)),
+      declRanges.length ? table(declRanges, [col("kind", "kind"), col("range", "range"), col("text", "text", null, { wrap: true }), ncol("cost", "amount", f, { bar: true }), ncol("count", "count")], { what: "ranges" }) : null));
+  }
+  function renderFile(file) {
+    curFile = file;
+    const list = (byFile.get(file) || []).slice().sort((a, b) =>
+      (a.seq != null && b.seq != null && a.seq !== b.seq) ? a.seq - b.seq : a._line - b._line);
+    const total = Math.max(1e-9, sum(list, (x) => num(x, "total_ns")));
+    const barWrap = h("div", { style: "display:flex;width:100%;height:34px;border:1px solid var(--border);border-radius:6px;overflow:hidden;background:var(--bg2)" });
+    for (const s of list) {
+      const w = (num(s, "total_ns") / total) * 100;
+      if (w < 0.15) continue;
+      const dom = num(s, "kernel_ns") >= num(s, "elab_ns") ? "kernel" : num(s, "compile_ns") >= num(s, "elab_ns") ? "compile" : num(s, "lint_ns") >= num(s, "elab_ns") ? "lint" : "elab";
+      const seg = h("div", {
+        style: "width:" + w.toFixed(3) + "%;height:100%;background:" + phaseColors[dom] + ";border-right:1px solid rgba(255,255,255,0.35);box-sizing:border-box;color:#fff;font-size:11px;line-height:34px;padding:0 4px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:pointer",
+        title: (s.name || s.pos) + " (" + s.pos + ") · " + f(num(s, "total_ns")) + " (" + fPct(w) + ")",
+        onclick: () => showDecl(s)
+      }, w > 4 ? (s.name || s.pos) : "");
+      barWrap.append(seg);
+    }
+    const leg = h("div", { class: "legend", style: "margin-top:8px" },
+      [["#3182ce", "elaboration"], ["#d69e2e", "kernel"], ["#38a169", "compiler"], ["#805ad5", "linter"]].map(([c, l]) =>
+        h("span", null, h("i", { style: "background:" + c }), l)));
+    const rowsEl = table(list, [ncol("#", "seq", (v, r) => v != null ? fN(v + 1) : "–"), pcol("where", "pos"), col("declaration", "name", null, { wrap: true }),
+      ncol("total", "total_ns", f, { bar: true }), ncol("elab", "elab_ns", f), ncol("kernel", "kernel_ns", f), ncol("compile", "compile_ns", f)], { what: "declarations", sort: 0, asc: true });
+    host.replaceChildren(panel("Chronological compile timeline: " + file,
+      "Declarations in elaboration order; each segment's width is its share of " + f(total) + ". Click a segment to inspect its breakdown and ranges.",
+      barWrap, leg), panel("Commands in order", null, rowsEl));
+    if (list.length) showDecl(list[0]);
+  }
+  const sel = files.length > 1 ? h("div", { class: "bar", style: "margin-bottom:8px" },
+    h("label", { class: "note", style: "margin:0 8px 0 0" }, "File:"),
+    h("select", { onchange: (e) => renderFile(e.target.value) },
+      files.map((fn) => h("option", { value: fn }, fn + " (" + f(sum(byFile.get(fn), (x) => num(x, "total_ns"))) + ")")))) : null;
+  renderFile(curFile);
+  return [sel, host, detail];
 });
 
 if (run) {
@@ -666,6 +812,60 @@ const PV = elab ? (function () {
   const fileOfPos = (p) => (isPos(p) ? splitPos(p)[0] : p || "?");
   // a declaration's key across two reports (as `leanprof compare` matches them)
   const declKey = (s) => s.key || s.name + " " + s.pos;
+  function indexFileDecls(ss) {
+    ss.sort((a, b) => splitPos(a.pos)[1] - splitPos(b.pos)[1]);
+    ss.forEach((s) => { s._line = splitPos(s.pos)[1]; });
+    const groups = new Map();
+    for (const s of ss) {
+      const k = declKey(s);
+      let g = groups.get(k);
+      if (!g) {
+        g = { key: k, name: s.name, pos: s.pos, _line: s._line, total_ns: 0, top: [], unfolded: [], _lines: [] };
+        for (const [, pk] of PARTS) g[pk] = 0;
+        groups.set(k, g);
+      }
+      g.total_ns += num(s, "total_ns");
+      for (const [, pk] of PARTS) g[pk] += num(s, pk);
+      g.top.push(...arr(s, "top"));
+      for (const u of arr(s, "unfolded")) {
+        const e = g.unfolded.find((x) => x.name === u.name && x.kind === u.kind);
+        if (e) { e.amount += num(u, "amount"); e.count += num(u, "count"); } else g.unfolded.push(Object.assign({}, u));
+      }
+      g._lines.push(s);
+      s._group = g;
+    }
+    const gs = [...groups.values()];
+    for (const g of gs) {
+      g.top.sort((a, b) => num(b, "amount") - num(a, "amount"));
+      g.top = g.top.slice(0, 5);
+      g.unfolded.sort((a, b) => num(b, "amount") - num(a, "amount"));
+      g._last = Math.max(...g._lines.map((x) => x._line));
+    }
+    gs.sort((a, b) => a._line - b._line);
+    gs.forEach((g, i) => { g._end = Math.max(g._last, i + 1 < gs.length ? gs[i + 1]._line - 1 : g._last + 40); });
+    return gs;
+  }
+  function indexFileRanges(ss, rawRanges) {
+    const out = [];
+    for (const r of rawRanges) {
+      const p = parseRange(r.range);
+      if (!p) continue;
+      r._p = p;
+      let lo = 0, hi = ss.length;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (ss[m]._line <= p.l1) lo = m + 1; else hi = m; }
+      r._decl = lo > 0 ? ss[lo - 1]._group.pos : null;
+      r._dkey = lo > 0 ? ss[lo - 1]._group.key : "";
+      out.push(r);
+    }
+    const seen = new Map();
+    out.slice().sort((a, b) => a._p.l1 - b._p.l1 || a._p.c1 - b._p.c1 || a._p.l2 - b._p.l2 || a._p.c2 - b._p.c2)
+      .forEach((r) => {
+        const k = r._dkey + "|" + r.kind + "|" + r.syntax + "|" + r.text;
+        r._occ = seen.get(k) || 0;
+        seen.set(k, r._occ + 1);
+      });
+    return out;
+  }
   function index(rep) {
     if (!rep) return null;
     const d = rep.data, files = new Map(), decls = new Map(), ranges = new Map();
@@ -680,72 +880,37 @@ const PV = elab ? (function () {
     // elaborated apart): those lines share its key. One declaration per key and file.
     const lines = new Map();
     for (const [fl, ss] of decls) {
-      ss.sort((a, b) => splitPos(a.pos)[1] - splitPos(b.pos)[1]);
-      ss.forEach((s) => { s._line = splitPos(s.pos)[1]; });
+      const gs = indexFileDecls(ss);
       lines.set(fl, ss);
       if (files.get(fl).synthetic) {
         const e = files.get(fl);
         for (const s of ss) { e.total_ns += num(s, "total_ns"); for (const [, k] of PARTS) e[k] += num(s, k); }
       }
-      const groups = new Map();
-      for (const s of ss) {
-        const k = declKey(s);
-        let g = groups.get(k);
-        if (!g) {
-          g = { key: k, name: s.name, pos: s.pos, _line: s._line, total_ns: 0, top: [], unfolded: [], _lines: [] };
-          for (const [, pk] of PARTS) g[pk] = 0;
-          groups.set(k, g);
-        }
-        g.total_ns += num(s, "total_ns");
-        for (const [, pk] of PARTS) g[pk] += num(s, pk);
-        g.top.push(...arr(s, "top"));
-        for (const u of arr(s, "unfolded")) {
-          const e = g.unfolded.find((x) => x.name === u.name && x.kind === u.kind);
-          if (e) { e.amount += num(u, "amount"); e.count += num(u, "count"); } else g.unfolded.push(Object.assign({}, u));
-        }
-        g._lines.push(s);
-        s._group = g;
-      }
-      const gs = [...groups.values()];
-      for (const g of gs) {
-        g.top.sort((a, b) => num(b, "amount") - num(a, "amount"));
-        g.top = g.top.slice(0, 5);
-        g.unfolded.sort((a, b) => num(b, "amount") - num(a, "amount"));
-        g._last = Math.max(...g._lines.map((x) => x._line));
-      }
-      gs.sort((a, b) => a._line - b._line);
-      gs.forEach((g, i) => { g._end = Math.max(g._last, i + 1 < gs.length ? gs[i + 1]._line - 1 : g._last + 40); });
       decls.set(fl, gs);
     }
     // each range belongs to the declaration of the line it starts in (or the last line above it)
+    const rawByFile = new Map();
     for (const r of arr(d, "ranges")) {
       const p = parseRange(r.range);
       if (!p) continue;
-      r._p = p;
-      const ss = lines.get(p.file) || [];
-      let lo = 0, hi = ss.length;
-      while (lo < hi) { const m = (lo + hi) >> 1; if (ss[m]._line <= p.l1) lo = m + 1; else hi = m; }
-      r._decl = lo > 0 ? ss[lo - 1]._group.pos : null;
-      r._dkey = lo > 0 ? ss[lo - 1]._group.key : "";
-      if (!ranges.has(p.file)) ranges.set(p.file, []);
-      ranges.get(p.file).push(r);
+      if (!rawByFile.has(p.file)) rawByFile.set(p.file, []);
+      rawByFile.get(p.file).push(r);
     }
-    // A range's identity across two reports: its declaration (by key, as
-    // declarations are matched) and which occurrence of the same text it is
-    // there, in source order. By text alone, two identical `simp`s, or ones in
-    // different declarations, were one row, each compared with their sum.
-    for (const rs of ranges.values()) {
-      const seen = new Map();
-      rs.slice().sort((a, b) => a._p.l1 - b._p.l1 || a._p.c1 - b._p.c1 || a._p.l2 - b._p.l2 || a._p.c2 - b._p.c2)
-        .forEach((r) => {
-          const k = r._dkey + "|" + r.kind + "|" + r.syntax + "|" + r.text;
-          r._occ = seen.get(k) || 0;
-          seen.set(k, r._occ + 1);
-        });
+    for (const [fl, rs] of rawByFile) {
+      ranges.set(fl, indexFileRanges(lines.get(fl) || [], rs));
     }
     return { d, files, decls, ranges };
   }
   const cur = index(elab), base = index(elabB);
+  chunkHooks.push((file, chunk) => {
+    const info = Object.assign({}, cur.files.get(file) || { file, module: file }, chunk.info || {});
+    if (chunk.tc_tree) info.tc_tree = chunk.tc_tree;
+    cur.files.set(file, info);
+    const ss = arr(chunk, "scopes");
+    const gs = indexFileDecls(ss);
+    cur.decls.set(file, gs);
+    cur.ranges.set(file, indexFileRanges(ss, arr(chunk, "ranges")));
+  });
   const fileList = [...cur.files.values()];
   // the folders: every prefix of a file's path
   const folderOf = (file) => { const i = file.lastIndexOf("/"); return i < 0 ? "" : file.slice(0, i); };
@@ -875,7 +1040,7 @@ const PV = elab ? (function () {
     const childOf = (x) => { const rest = folder ? x.file.slice(folder.length + 1) : x.file; const i = rest.indexOf("/"); return i < 0 ? null : (folder ? folder + "/" : "") + rest.slice(0, i); };
     for (const x of files) { const c = childOf(x); if (c) { if (!kids.has(c)) kids.set(c, []); kids.get(c).push(x); } }
     const rows = [...kids].map(([p, xs]) => Object.assign(agg(xs), { name: p.split("/").pop() + "/", key: "dir " + p, _dir: p }))
-      .concat(files.filter((x) => !childOf(x)).map((x) => Object.assign({}, x, { name: x.file.split("/").pop(), key: "module " + (x.module || x.file), decls: (cur.decls.get(x.file) || []).length })));
+      .concat(files.filter((x) => !childOf(x)).map((x) => Object.assign({}, x, { name: x.file.split("/").pop(), key: "module " + (x.module || x.file), decls: x.decl_count != null ? num(x, "decl_count") : (cur.decls.get(x.file) || []).length })));
     let bRows = null;
     if (base) {
       const bk = new Map();
@@ -905,8 +1070,9 @@ const PV = elab ? (function () {
     const tree = { n: folder || D.project, v: all, k: "file", c: rows.filter((r) => num(r, "total_ns") > 0).map((r) => r._dir
       ? { n: r.name, v: num(r, "total_ns"), k: "file", c: under(cur, r._dir).map((x) => ({ n: x.file.split("/").pop(), v: num(x, "total_ns"), k: "file" })).sort((a, b) => b.v - a.v) }
       : { n: r.name, v: num(r, "total_ns"), k: "file", c: (cur.decls.get(r.file) || []).map((s) => ({ n: shortName(s), v: num(s, "total_ns"), p: s.pos, k: "elab" })).sort((a, b) => b.v - a.v) }).sort((a, b) => b.v - a.v) };
+    const declTotal = sum(files, (x) => (x.decl_count != null ? num(x, "decl_count") : (cur.decls.get(x.file) || []).length));
     return [levelTiles(o, b),
-      panel(top ? "Folders and modules" : "In " + folder + "/", fN(files.length) + " modules, " + fN(decls.length) + " declarations with cost. Click a folder or module to go down a level." + (base ? " Compared with " + elabB.path + ": modules by name." : ""), legend, childTable),
+      panel(top ? "Folders and modules" : "In " + folder + "/", fN(files.length) + " modules, " + fN(declTotal) + " declarations with cost. Click a folder or module to go down a level." + (site ? " Module details load on demand." : "") + (base ? " Compared with " + elabB.path + ": modules by name." : ""), legend, childTable),
       tree.c.length ? panel("Where it went", "Each box's width is its share; click to zoom.", flame(tree, { fmt: f })) : null,
       panel("Costliest declarations", null, declTable(decls, bDecls, all)),
       reps.length || (bReps && bReps.length) ? panel("Repeated work", top ? "The same operation (up to metavariable numbers) done more than once, across the project: candidates for a cached instance, a lemma or `termination_by`/`decreasing_by`." + cut("repeated", "repeated operations")
@@ -919,10 +1085,18 @@ const PV = elab ? (function () {
     const bx = base && [...base.files.values()].find((y) => (y.module || y.file) === (x.module || x.file));
     const decls = cur.decls.get(file) || [], bDecls = bx ? base.decls.get(bx.file) || [] : base ? [] : null;
     const ranges = cur.ranges.get(file) || [], bRanges = bx ? base.ranges.get(bx.file) || [] : base ? [] : null;
+    const tcColor = (n) => {
+      const failRatio = n.v > 0 ? (n.fv || 0) / n.v : 0;
+      if (failRatio > 0.5) return isDark() ? "#9c3535" : "#e88a8a";
+      if (failRatio > 0.1) return isDark() ? "#9c6b25" : "#efc27a";
+      return colorOf({ n: n.n, k: "elab" });
+    };
+    const tcLegend = [[isDark() ? "#9c3535" : "#e88a8a", ">50% backtracking (failed)"], [isDark() ? "#9c6b25" : "#efc27a", "10-50% backtracking"], [colorOf({ n: "ok", k: "elab" }), "mostly succeeded"]];
     return [levelTiles(x, bx),
       x.first_error ? panel("Error", "Lean stopped on this module; costs stop at the error.", h("pre", { class: "mono pv-err" }, x.first_error)) : null,
       panel("Declarations in " + file, (x.module ? "Module " + x.module + ". " : "") + fN(decls.length) + " declarations and commands with cost" + (num(x, "wall_ns") ? "; the module's process took " + fNs(num(x, "wall_ns")) + " of wall time, imports included" : "") + ". Click one for its terms and tactics.",
         legend, declTable(decls, bDecls, num(x, "total_ns"))),
+      x.tc_tree && num(x.tc_tree, "v") > 0 ? panel("Type-class synthesis flame graph", "Nested `Meta.synthInstance` and `apply` frames for this module; red/amber highlights failed backtracking branches.", flame(x.tc_tree, { fmt: f, color: tcColor, legend: tcLegend })) : null,
       arr(x, "repeated").length ? panel("Repeated work in this module", "Its 10 costliest repeated operations: how often and what they cost here, and in all files.", repTable(arr(x, "repeated"), bx ? bx.repeated || null : base ? [] : null, true)) : null,
       arr(x, "unfolded").length ? panel("Definitions behind the work in this module", DEFS_NOTE + " Its 10 costliest; sites are declarations of this module.", constTable(arr(x, "unfolded"), bx ? bx.unfolded || null : base ? [] : null, "declarations")) : null,
       ranges.length ? panel("Costliest terms and tactics", "By exact source range; inclusive (a tactic contains those under it).", rangeTable(ranges, bRanges, num(x, "total_ns"))) : null];
@@ -1000,6 +1174,17 @@ const PV = elab ? (function () {
       panel("Source", null, sourceSpan(file, p.l1 - 3, p.l2 + 3, (n) => n >= p.l1 && n <= p.l2))];
   }
   function draw() {
+    if (state.f && hasChunk(state.f) && !loadedChunks.has(state.f)) {
+      const want = state.f;
+      root.replaceChildren(crumbs(), panel("Loading " + want + "…", "Fetching module profile chunk."));
+      loadChunk(want).then(() => { if (state.f === want) draw(); }).catch((e) => {
+        if (state.f === want) {
+          root.replaceChildren(crumbs(), panel("Could not load " + want,
+            "Failed to fetch module chunk (" + e.message + "). Chunked sites need HTTP (run `python3 -m http.server` in the site directory, or host on GitHub Pages)."));
+        }
+      });
+      return;
+    }
     const v = state.r ? rangeView(state.f, state.d, state.r) : state.d ? declView(state.f, state.d) : state.f ? fileView(state.f) : folderView(state.p || "");
     root.replaceChildren(crumbs(), ...v.filter(Boolean));
     flames.forEach((x) => x.isConnected && x._draw());
@@ -1026,24 +1211,82 @@ if (meas) addTab("measure", "Measure", null, () => {
     arr(d, "heartbeats").length ? panel("Heartbeats per declaration", null, table(arr(d, "heartbeats"), [col("declaration", "key", null, { wrap: true }), ncol("heartbeats", "heartbeats", fHB, { bar: true })])) : null];
 });
 
-// ---------- the memory of a build (leanprof build-memory) ----------
+// ---------- the memory & timing of a build (leanprof build-memory) ----------
 const bmem = by["build-memory"] && by["build-memory"].cur;
-if (bmem) addTab("build-memory", "Build memory", arr(bmem.data, "modules").length, () => {
-  const d = bmem.data, ms = arr(d, "modules"), cp = d.concurrent_peak || {}, sm = d.sampled, lim = d.mem_limit, bud = d.budget;
+if (bmem) addTab("build-memory", "Build", arr(bmem.data, "modules").length, () => {
+  const d = bmem.data, ms = arr(d, "modules"), cp = d.concurrent_peak || {}, sm = d.sampled, lim = d.mem_limit, bud = d.budget, bt = d.build_timing;
   const kv = (rows) => h("div", { class: "kv" }, rows.flatMap(([k, v]) => [h("div", null, k), h("div", null, v)]));
   const priv = d.platform === "macOS" ? "footprint" : "anonymous";
   const bOpt = (k) => (v, r) => (r[k] == null ? "–" : fBytes(v));
   const rows = [["modules compiled", fN(ms.length) + (d.build_exit ? " (the build failed, exit code " + d.build_exit + ")" : "")],
     ["at most at a time", fN(num(d, "max_concurrent")) + (d.jobs ? " (--jobs " + d.jobs + ")" : "") + " on " + d.cpus + " CPUs, " + d.platform],
     ["peaks of the modules running together, added up", fBytes(num(cp, "sum_of_peaks")) + " (" + arr(cp, "modules").join(", ") + ")"]];
+  if (bt && num(bt, "wall_ms") > 0) {
+    rows.push(["build timing", "wall " + fNs(num(bt, "wall_ms") * 1e6) + ", total work " + fNs(num(bt, "total_work_ms") * 1e6) +
+      " (" + num(bt, "parallelism").toFixed(2) + "× parallelism), critical path " + fNs(num(bt, "critical_path_ms") * 1e6) +
+      " (" + arr(bt, "critical_path").length + " modules)"]);
+  }
   if (sm) rows.push(["sampled while the build ran", "resident sets added up: " + fBytes(num(sm, "rss_sum")) + "; private memory added up, plus the largest shared part once: " + fBytes(num(sm, "private_sum_plus_shared")) + " (" + fN(num(sm, "samples")) + " samples)"]);
-  if (lim) rows.push(["memory limit " + fBytes(num(lim, "limit")), "at most " + num(lim, "safe_jobs") + " jobs: the largest resident peaks add up to " + fBytes(num(lim, "largest_rss_sum")) +
+  if (lim) rows.push(["memory limit " + fBytes(num(lim, "limit")), "at most " + num(lim, "safe_jobs") + " jobs (worst-case): " + fBytes(num(lim, "largest_rss_sum")) +
+    (lim.graph_safe_jobs != null && lim.graph_safe_jobs > num(lim, "safe_jobs") ? "; DAG-aware: up to " + lim.graph_safe_jobs + " jobs (" + fBytes(num(lim, "graph_rss_peak")) + ")" : "") +
     (lim.estimated_jobs != null ? "; with shared .olean pages counted once (an estimate): " + lim.estimated_jobs + " jobs" : "") + (arr(lim, "near").length ? "; near the limit: " + arr(lim, "near").join(", ") : "")]);
   if (bud) rows.push(["budget per module " + fBytes(num(bud, "limit")), arr(bud, "over").length ? arr(bud, "over").map((o) => o.module + " (" + fBytes(num(o, "peak_rss")) + ")").join(", ") : "no module above it"]);
-  const out = [panel("Summary", "From " + bmem.path + " (leanprof build-memory): the peak memory of each `lean` process of a real lake build.", kv(rows)),
-    panel("Modules", "peak RSS: resident set, with the pages of mapped .olean files, which processes share; " + priv + ": private memory; imports: `lean` on the module's header alone (the environment after its imports); own: the rest of the peak, approximately the module's own elaboration.",
-      table(ms, [col("module", "module", null, { wrap: true }), ncol("peak RSS", "peak_rss", fBytes, { bar: true }), ncol(priv, "private_peak", bOpt("private_peak")),
-        ncol("imports", "imports_rss", bOpt("imports_rss")), ncol("own", "own_rss", bOpt("own_rss")), ncol("wall", "wall_ms", (v) => fNs(v * 1e6))], { what: "modules" }))];
+  const out = [panel("Summary", "From " + bmem.path + " (leanprof build-memory): peak memory, critical path, and parallel scheduling of each `lean` process in a real lake build.", kv(rows))];
+  // Build Gantt timeline packed onto non-overlapping swimlanes
+  if (ms.length && ms.some((m) => num(m, "end_ms") > num(m, "start_ms"))) {
+    const t0 = Math.min(...ms.map((m) => num(m, "start_ms")));
+    const t1 = Math.max(...ms.map((m) => num(m, "end_ms")));
+    const span = Math.max(1, t1 - t0);
+    const ordered = ms.slice().sort((a, b) => num(a, "start_ms") - num(b, "start_ms") || num(b, "end_ms") - num(a, "end_ms"));
+    const lanes = [];
+    for (const m of ordered) {
+      let li = lanes.findIndex((end) => end <= num(m, "start_ms"));
+      if (li < 0) { li = lanes.length; lanes.push(0); }
+      lanes[li] = num(m, "end_ms");
+      m._lane = li;
+    }
+    const rowH = 22, gap = 3, padTop = 18;
+    const svgH = padTop + lanes.length * (rowH + gap) + 8;
+    const wrap = h("div", { style: "position:relative;overflow-x:auto;border:1px solid var(--border);border-radius:6px;padding:6px;background:var(--bg2)" });
+    const inner = h("div", { style: "position:relative;min-width:600px;height:" + svgH + "px" });
+    for (let k = 0; k <= 4; k++) {
+      const pct = k * 25;
+      inner.append(h("div", { style: "position:absolute;left:" + pct + "%;top:0;font-size:11px;color:var(--muted);transform:translateX(" + (k === 4 ? "-100%" : k === 0 ? "0" : "-50%") + ")" },
+        fNs((span * k / 4) * 1e6)));
+    }
+    for (const m of ordered) {
+      const left = ((num(m, "start_ms") - t0) / span) * 100;
+      const width = Math.max(0.4, ((num(m, "end_ms") - num(m, "start_ms")) / span) * 100);
+      const top = padTop + m._lane * (rowH + gap);
+      const crit = !!m.on_critical_path;
+      const bar = h("div", {
+        style: "position:absolute;left:" + left.toFixed(3) + "%;width:" + width.toFixed(3) + "%;top:" + top + "px;height:" + rowH +
+          "px;background:" + (crit ? "var(--bad,#c92a2a)" : "var(--accent,#2b6cb0)") +
+          ";color:#fff;font-size:11px;line-height:" + rowH + "px;padding:0 4px;border-radius:3px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;box-sizing:border-box;cursor:default;opacity:" + (crit ? "0.95" : "0.78"),
+        title: m.module + " · wall " + fNs(num(m, "wall_ms") * 1e6) + " · RSS " + fBytes(num(m, "peak_rss")) +
+          (m.slack_ms != null ? " · slack " + fNs(num(m, "slack_ms") * 1e6) : "") +
+          (crit ? " [critical path]" : "")
+      }, m.module);
+      inner.append(bar);
+    }
+    wrap.append(inner);
+    out.push(panel("Build timeline", "Actual start and end times of each `lean` compilation packed onto worker lanes. Highlighted bars lie on the critical path.", wrap));
+  }
+  if (bt && arr(bt, "critical_path").length) {
+    out.push(panel("Critical path", "Longest dependency chain through the build (total " + fNs(num(bt, "critical_path_ms") * 1e6) + "). Speeding up any module off this path cannot shorten a fully parallel build.",
+      table(arr(bt, "critical_path"), [col("module", "module", null, { wrap: true }), ncol("wall", "wall_ms", (v) => fNs(v * 1e6), { bar: true }), ncol("peak RSS", "peak_rss", fBytes)], { what: "modules", sort: -1 })));
+  }
+  if (bt && arr(bt, "scaling").length > 1) {
+    out.push(panel("Simulated parallel scaling", "Estimated wall time and peak memory across `-j` worker counts from the measured module durations and import graph.",
+      table(arr(bt, "scaling"), [ncol("-j jobs", "jobs", fN), ncol("simulated wall", "wall_ms", (v) => fNs(v * 1e6), { bar: true }),
+        ncol("speedup", "speedup", (v) => num({ v }, "v").toFixed(2) + "×"), ncol("peak RSS", "peak_rss", fBytes), ncol("est private+shared", "peak_private_est", fBytes)], { what: "configs", sort: 0, asc: true })));
+  }
+  out.push(panel("Modules", "peak RSS: resident set, with the pages of mapped .olean files, which processes share; " + priv + ": private memory; imports: `lean` on the module's header alone (the environment after its imports); own: the rest of the peak, approximately the module's own elaboration.",
+    table(ms, [col("module", "module", null, { wrap: true }), ncol("peak RSS", "peak_rss", fBytes, { bar: true }), ncol(priv, "private_peak", bOpt("private_peak")),
+      ncol("imports", "imports_rss", bOpt("imports_rss")), ncol("own", "own_rss", bOpt("own_rss")), ncol("wall", "wall_ms", (v) => fNs(v * 1e6)),
+      ncol("slack", "slack_ms", (v, r) => r.slack_ms == null ? "–" : fNs(v * 1e6)),
+      ncol("rebuild work", "rebuild_total_ms", (v, r) => r.rebuild_total_ms == null ? "–" : fNs(v * 1e6)),
+      ncol("+mods", "rebuild_modules", (v, r) => r.rebuild_modules == null ? "–" : fN(v))], { what: "modules" })));
   for (const s of arr(d, "declarations")) {
     out.push(panel(s.module + ": memory per command", "Elaborated serially (one command at a time, no parallel proofs). Peak rise: how much the process's peak rose while the command ran: when memory was reached, not memory the command owns. " +
       (s.error ? "Not measured: " + s.error : "After the imports: " + fBytes(num(s, "imports_rss")) + " resident; peak of the run: " + fBytes(num(s, "peak_rss")) + "."),

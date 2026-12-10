@@ -129,11 +129,12 @@ users than the rest of v0.2.0, and take priority over its long tail.
     ([case study](docs/case-studies/compile-time-fixes.md): on Batteries,
     kept edits cut three lemmas from 25.2, 17.4 and 16.3 M heartbeats to
     8.3, 6.2 and 6.0 M).
-  - [ ] *(in progress)* **Whole-project build time.** Real `lake build`
-    task timings (not inferred from the import graph): the critical path,
-    each module's slack, parallelism over time, the measured rebuild cost
-    of touching each module, and import removals accepted only after a
-    build proves them.
+  - [x] **Whole-project build time.** Real `lake build`
+    task timings in `build-memory` (`c/leanwrap.c`): the critical path,
+    each module's slack, parallelism over time, simulated `-j` parallel scaling,
+    the measured rebuild cost of touching each module, Perfetto `--trace`,
+    transitively-reduced `--dot`, and an interactive build timeline in `leanprof html`.
+    (Import removals verified by a rebuild remain open.)
   - [ ] *(in progress)* **Project-wide compile-time fixes.** Cross-file
     candidates (make a definition irreducible, an instance's priority, a
     `@[simp]` lemma tried often and rarely used), each verified by
@@ -281,8 +282,8 @@ Ranked; the open ones are planned after v0.2.0.
   together at the peak, the most jobs under a limit, a per-module budget for
   CI, and the commands during which a serial run's peak rose
   ([guide](docs/guide/compile-time.md#memory-of-compilation)). Still open:
-  - [ ] A jobs estimate from the dependency graph and measured durations
-    (which modules can run together), instead of any `j` heaviest at once.
+  - [x] A jobs estimate from the dependency graph and measured durations
+    (which modules can run together: `graph_safe_jobs` in `build-memory`), instead of only any `j` heaviest at once.
   - [ ] An exact private-memory peak on Linux (now `RssAnon` read every
     20 ms), and the page cache a cgroup charges for the `.olean` files.
   - [ ] Memory per command in the build itself: only a serial run is
@@ -442,11 +443,10 @@ Still to do:
     spread, or report the per-run noise next to the verdict.
   - [x] `measure --scope NAME`: time a `profile!` scope instead of the whole
     process (a 10.4% slowdown read as +10.4%, was 8.2%).
-  - [ ] Several named benchmarks per summary, each judged; read LeanBench's
-    JSON in `judge`/`report-md` so its users get copies and allocations next
-    to its timings. Link each finding to its before/after experiment, and
-    report setup, collection and analysis cost separately.
-  - [ ] Radar JSONL output.
+  - [x] Several named benchmarks per summary (`measure-pair --scopes A,B,…`), each judged; read LeanBench's
+    JSON in `compare`/`report-md --leanbench` so its users get copies and allocations next
+    to its timings.
+  - [x] Radar JSONL output (`leanprof export-radar`).
   - [x] Support Lean versions before 4.34 where the runtime allows
     (LeanBench, plain Lean, runs from 4.27 to 4.35): 4.27 and later.
 
@@ -611,7 +611,7 @@ benchmark measures them.
   `--time-tiny` instruments them too).
 - [ ] Elaborator-level variant (`set_option leanprof.auto true`) for finer
   control without the compiler wrapper.
-- [ ] `@[profile]` attribute on definitions.
+- [x] `@[profile]` attribute (and `profiled def`) on definitions.
 - [x] `scripts/leanprof-cc`: `LEAN_CC` wrapper that adds the copy flags to
   every package, dependencies included.
 - [x] `lake exe leanprof run <exe>`: builds with the copy flags (and

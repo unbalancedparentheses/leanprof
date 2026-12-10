@@ -78,6 +78,10 @@
         "null"
       ]
     },
+    "benchmarks": {
+      "description": "Per-scope paired results when multiple scopes are measured together (`--scopes A,B`).",
+      "type": "array"
+    },
     "builds": {
       "type": [
         "object",
@@ -147,6 +151,14 @@
             "type": "boolean"
           },
           "process_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "instructions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cycles": {
             "type": "integer",
             "minimum": 0
           },

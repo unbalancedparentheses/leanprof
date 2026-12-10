@@ -260,6 +260,55 @@ def sources (positions : Array String) (context : Nat) (limit : Nat := 1500) : I
     files := files.push (f, Json.mkObj out.toList)
   return Json.mkObj files.toList
 
+/-- `File.lean:12` or `File.lean:12:3-14:5` -> `File.lean`. -/
+def fileOfRangeOrPos (s : String) : String :=
+  match s.splitOn ".lean:" with
+  | p :: _ :: _ => p ++ ".lean"
+  | _ => s
+
+/-- Relative path under `modules/` for a source file (`A/B.lean` -> `A/B.json`). -/
+def chunkRelPath (file : String) : String :=
+  let clean := (file.splitOn "/").filter fun p => !p.isEmpty && p != "." && p != ".."
+  let joined := "/".intercalate clean
+  let base := if joined.endsWith ".lean" then (joined.dropEnd 5).toString else joined
+  (if base.isEmpty then "module" else base) ++ ".json"
+
+/-- Extract source lines of a single file around its scopes and exact ranges, for a site chunk. -/
+def fileSourceLines (file : String) (scopes ranges : Array Json) (context : Nat) : IO Json := do
+  unless ← (file : FilePath).pathExists do return Json.mkObj []
+  let text ← try IO.FS.readFile file catch _ => return Json.mkObj []
+  let lines := (text.splitOn "\n").toArray
+  let mut keep : Std.HashSet Nat := {}
+  let addSpan (lo hi : Nat) (s : Std.HashSet Nat) : Std.HashSet Nat := Id.run do
+    let mut acc := s
+    let a := max 1 (lo - min lo context)
+    let b := min lines.size (hi + context)
+    for k in [a:b + 1] do
+      acc := acc.insert k
+    return acc
+  for sc in scopes do
+    if let some (_, l) := parsePos (str sc "pos") then
+      keep := addSpan l (l + max context 12) keep
+  for r in ranges do
+    if let some (_, l) := parsePos (str r "pos") then
+      keep := addSpan l l keep
+    let rs := str r "range"
+    match rs.splitOn ".lean:" with
+    | _ :: tail :: _ =>
+      match tail.splitOn "-" with
+      | [a, b] =>
+        let l1 := (a.splitOn ":").head?.bind String.toNat?
+        let l2 := (b.splitOn ":").head?.bind String.toNat?
+        if let (some l1, some l2) := (l1, l2) then
+          keep := addSpan l1 (min l2 (l1 + 60)) keep
+      | _ => pure ()
+    | _ => pure ()
+  let sorted := (keep.toArray.qsort (· < ·)).extract 0 5000
+  let out := sorted.map fun k =>
+    let t := lines[k - 1]!
+    (toString k, Json.str (if t.length > 400 then String.ofList (t.toList.take 400) ++ "…" else t))
+  return Json.mkObj out.toList
+
 /-- `j` without the field `k` in any object inside it. -/
 partial def dropField (k : String) : Json → Json
   | .obj kvs => Json.mkObj ((kvs.erase k).toList.map fun (k', v) => (k', dropField k v))
@@ -270,6 +319,8 @@ partial def dropField (k : String) : Json → Json
 
 structure Opts where
   out : String := ".lake/leanprof/report.html"
+  site : Option String := none
+  prebuiltChunks : Bool := false
   trace : Option String := none
   profile : Option String := none
   threshold : Float := 10
@@ -286,6 +337,8 @@ structure Opts where
 partial def parse (o : Opts) : List String → Except String Opts
   | [] => .ok o
   | "-o" :: f :: rest | "--out" :: f :: rest => parse { o with out := f } rest
+  | "--site" :: d :: rest => parse { o with site := some d } rest
+  | "--prebuilt-chunks" :: rest => parse { o with prebuiltChunks := true } rest
   | "--trace" :: f :: rest => parse { o with trace := some f } rest
   | "--profile" :: f :: rest => parse { o with profile := some f } rest
   | "--threshold" :: v :: rest => parse { o with threshold := v.toNat!.toFloat } rest
@@ -312,7 +365,7 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
   let o ← IO.ofExcept (parse {} argv)
   let dir : FilePath := ".lake" / "leanprof"
   let files ← if !o.files.isEmpty then pure o.files else
-    (#["report.json", "elab.json", "measure.json"] : Array String).filterMapM fun (f : String) => do
+    (#["report.json", "elab.json", "measure.json", "build-memory.json"] : Array String).filterMapM fun (f : String) => do
       return if ← (dir / f).pathExists then some (dir / f).toString else none
   if files.isEmpty then
     throw <| IO.userError s!"no reports in {dir}: run `leanprof run`, `sample` or `elab` first, or name them\n\n{usage}"
@@ -325,18 +378,23 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
     loaded := loaded.push (f, kindOf j, j)
   let mut reports : Array Json := #[]
   let mut positions : Array String := #[]
+  let mut siteMap : Array (String × Json) := #[]
+  let mut siteChunksWritten : Nat := 0
+  let isSite := o.site.isSome
+  if let some sd := o.site then
+    IO.FS.createDirAll ((sd : FilePath) / "modules")
   for i in [0:loaded.size] do
     let (f, kind, j) := loaded[i]!
     let same := loaded.filter (kindClass ·.2.1 == kindClass kind)
     if same.size > 2 then
       throw <| IO.userError s!"{same.size} {kindClass kind} reports given: at most two of a kind (base and new)"
     let role := if same.size == 1 then "only" else if same[0]!.1 == f then "base" else "new"
-    positions := collectPos j positions
     -- a base is only compared: without the operations behind each line, it is smaller
     let j := if role == "base" && kind == "elab" then
-        j.setObjVal! "scopes" (Json.arr <| (arr j "scopes").map fun
+        let j := j.setObjVal! "scopes" (Json.arr <| (arr j "scopes").map fun
           | .obj kvs => .obj (kvs.erase "top")
           | x => x)
+        match j with | .obj kvs => .obj (kvs.erase "tc_tree") | x => x
       else j
     -- what the page does not show: where each definition's file is on this machine (for the
     -- editor), and tactics by line when the report has them by exact range
@@ -344,21 +402,96 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
         let j := dropField "path" j
         if flag j "exact_ranges" then j.setObjVal! "tactics" (Json.arr #[]) else j
       else j
-    -- the costliest source ranges (an elab report lists up to 20,000)
     let rangesTotal := (arr j "ranges").size
-    let j := if kind == "elab" && rangesTotal > o.ranges then
-        j.setObjVal! "ranges" (Json.arr ((arr j "ranges").extract 0 o.ranges)) else j
-    -- a large project's report (Mathlib's: 25,000 repeated operations) is cut the same way
     let (repTotal, constTotal) := ((arr j "repeated").size, (arr j "constants").size)
-    let j := if kind != "elab" then j else
-      let j := if repTotal > o.keep then j.setObjVal! "repeated" (Json.arr ((arr j "repeated").extract 0 o.keep)) else j
-      let j := if constTotal > o.keep then j.setObjVal! "constants" (Json.arr ((arr j "constants").extract 0 o.keep)) else j
-      if (arr j "scopes").size > o.keep then
-        j.setObjVal! "scopes" (Json.arr ((arr j "scopes").mapIdx fun i s =>
-          if i < o.keep then s else match s with
-            | .obj kvs => .obj ((kvs.erase "top").erase "unfolded")
-            | x => x))
-      else j
+    let mut j := j
+    if isSite && kind == "elab" && role != "base" then
+      let siteDir : FilePath := o.site.get!
+      let modDir : FilePath := siteDir / "modules"
+      let allFiles := arr j "files"
+      let allScopes := arr j "scopes"
+      let allRanges := arr j "ranges"
+      if o.prebuiltChunks then
+        for fx in allFiles do
+          let fp := str fx "file"
+          if !fp.isEmpty then
+            let rel := chunkRelPath fp
+            if ← (modDir / rel).pathExists then
+              siteMap := siteMap.push (fp, Json.str rel)
+              siteChunksWritten := siteChunksWritten + 1
+      else
+        let mut byFileScopes : Std.HashMap String (Array Json) := {}
+        for s in allScopes do
+          let fp := fileOfRangeOrPos (str s "pos")
+          if !fp.isEmpty then
+            byFileScopes := byFileScopes.insert fp ((byFileScopes.getD fp #[]).push s)
+        let mut byFileRanges : Std.HashMap String (Array Json) := {}
+        for r in allRanges do
+          let fp := fileOfRangeOrPos (let rp := str r "range"; if rp.isEmpty then str r "pos" else rp)
+          if !fp.isEmpty then
+            byFileRanges := byFileRanges.insert fp ((byFileRanges.getD fp #[]).push r)
+        let mut fileInfoMap : Std.HashMap String Json := {}
+        let mut fileOrder : Array String := #[]
+        for fx in allFiles do
+          let fp := str fx "file"
+          if !fp.isEmpty && !fileInfoMap.contains fp then
+            fileInfoMap := fileInfoMap.insert fp fx
+            fileOrder := fileOrder.push fp
+        for (fp, _) in byFileScopes.toArray do
+          if !fileInfoMap.contains fp then
+            fileOrder := fileOrder.push fp
+        let slimInlineFiles := fileOrder.size > 400
+        let mut compactFiles : Array Json := #[]
+        for fp in fileOrder do
+          let rel := chunkRelPath fp
+          let fScopes := byFileScopes.getD fp #[]
+          let fRanges := byFileRanges.getD fp #[]
+          let fSources ← fileSourceLines fp fScopes fRanges o.context
+          let infoJson := fileInfoMap.getD fp (Json.mkObj [("file", Json.str fp), ("module", Json.str fp)])
+          let chunkObj := Json.mkObj ([("file", Json.str fp), ("info", infoJson),
+            ("scopes", Json.arr fScopes), ("ranges", Json.arr fRanges), ("sources", fSources)] ++
+            (if fileOrder.size == 1 then
+              match j.getObjVal? "tc_tree" with | .ok t => [("tc_tree", t)] | .error _ => []
+            else []))
+          let outPath := modDir / rel
+          if let some p := outPath.parent then IO.FS.createDirAll p
+          IO.FS.writeFile outPath chunkObj.compress
+          siteMap := siteMap.push (fp, Json.str rel)
+          siteChunksWritten := siteChunksWritten + 1
+          let infoWithCount := infoJson.setObjVal! "decl_count" (toJson fScopes.size)
+          let inlineInfo := if slimInlineFiles then
+            match infoWithCount with
+            | .obj kvs => .obj ((kvs.erase "repeated").erase "unfolded")
+            | x => x
+          else infoWithCount
+          compactFiles := compactFiles.push inlineInfo
+        j := j.setObjVal! "files" (Json.arr compactFiles)
+      -- slim the inline index.html payload: ranges and per-file source live in modules/ chunks
+      j := j.setObjVal! "ranges" (Json.arr #[])
+      let sortedScopes := allScopes.qsort fun a b =>
+        ((a.getObjVal? "total_ns").toOption >>= numOf).getD 0 > ((b.getObjVal? "total_ns").toOption >>= numOf).getD 0
+      let keptScopes := (sortedScopes.extract 0 (min sortedScopes.size (min o.keep 1500))).mapIdx fun idx s =>
+        if idx < 300 then s else match s with
+          | .obj kvs => .obj ((kvs.erase "top").erase "unfolded")
+          | x => x
+      j := j.setObjVal! "scopes" (Json.arr keptScopes)
+      if repTotal > o.keep then j := j.setObjVal! "repeated" (Json.arr ((arr j "repeated").extract 0 o.keep))
+      if constTotal > o.keep then j := j.setObjVal! "constants" (Json.arr ((arr j "constants").extract 0 o.keep))
+    else
+      positions := collectPos j positions
+      -- the costliest source ranges (an elab report lists up to 20,000)
+      j := if kind == "elab" && rangesTotal > o.ranges then
+          j.setObjVal! "ranges" (Json.arr ((arr j "ranges").extract 0 o.ranges)) else j
+      -- a large project's report (Mathlib's: 25,000 repeated operations) is cut the same way
+      j := if kind != "elab" then j else
+        let j := if repTotal > o.keep then j.setObjVal! "repeated" (Json.arr ((arr j "repeated").extract 0 o.keep)) else j
+        let j := if constTotal > o.keep then j.setObjVal! "constants" (Json.arr ((arr j "constants").extract 0 o.keep)) else j
+        if (arr j "scopes").size > o.keep then
+          j.setObjVal! "scopes" (Json.arr ((arr j "scopes").mapIdx fun i s =>
+            if i < o.keep then s else match s with
+              | .obj kvs => .obj ((kvs.erase "top").erase "unfolded")
+              | x => x))
+        else j
     let mut entry : List (String × Json) := [("path", Json.str f), ("kind", Json.str kind),
       ("role", Json.str role), ("data", j)] ++ (if kind == "elab" then [("ranges_total", toJson rangesTotal),
         ("repeated_total", toJson repTotal), ("constants_total", toJson constTotal)] else [])
@@ -393,14 +526,27 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
           entry := entry ++ [("flame", t), ("flame_from", Json.str tr)]
     reports := reports.push (Json.mkObj entry)
   let project := ((← IO.currentDir).fileName).getD "project"
-  let data := Json.mkObj [("project", Json.str project), ("title", Json.str (o.title.getD s!"leanprof · {project}")),
+  let siteField : List (String × Json) :=
+    if isSite && !siteMap.isEmpty then
+      [("site", Json.mkObj [("chunked", Json.bool true), ("modules_dir", Json.str "modules"),
+        ("files", Json.mkObj siteMap.toList)])]
+    else []
+  let data := Json.mkObj ([("project", Json.str project), ("title", Json.str (o.title.getD s!"leanprof · {project}")),
     ("threshold", toJson o.threshold), ("min_ms", toJson o.minMs),
-    ("reports", Json.arr reports), ("sources", ← sources positions o.context)]
+    ("reports", Json.arr reports), ("sources", ← sources positions o.context)] ++ siteField)
   let page := LeanprofHtml.page (o.title.getD s!"leanprof: {project}") data.compress
-  if let some d := (o.out : FilePath).parent then
-    if !d.toString.isEmpty then IO.FS.createDirAll d
-  IO.FS.writeFile o.out page
-  IO.println s!"leanprof: wrote {o.out} ({page.utf8ByteSize / 1024} KiB, {files.size} report{if files.size == 1 then "" else "s"}: {", ".intercalate files.toList})"
+  if let some sd := o.site then
+    let outHtml := (sd : FilePath) / "index.html"
+    IO.FS.writeFile outHtml page
+    let manifest := Json.mkObj [("project", Json.str project), ("title", Json.str (o.title.getD s!"leanprof · {project}")),
+      ("modules", toJson siteChunksWritten), ("files", Json.mkObj siteMap.toList)]
+    IO.FS.writeFile ((sd : FilePath) / "manifest.json") manifest.compress
+    IO.println s!"leanprof: wrote site to {sd}/ (index.html {page.utf8ByteSize / 1024} KiB, {siteChunksWritten} module chunks in {sd}/modules/)"
+  else
+    if let some d := (o.out : FilePath).parent then
+      if !d.toString.isEmpty then IO.FS.createDirAll d
+    IO.FS.writeFile o.out page
+    IO.println s!"leanprof: wrote {o.out} ({page.utf8ByteSize / 1024} KiB, {files.size} report{if files.size == 1 then "" else "s"}: {", ".intercalate files.toList})"
   return 0
 
 end LeanprofHtml
