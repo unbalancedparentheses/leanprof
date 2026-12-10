@@ -169,7 +169,14 @@ function loadChunk(file) {
   const url = (site.modules_dir || "modules") + "/" + site.files[file];
   const p = fetch(url).then((r) => {
     if (!r.ok) throw new Error("HTTP " + r.status + " for " + url);
-    return r.json();
+    return r.arrayBuffer();
+  }).then((buf) => {
+    const u8 = new Uint8Array(buf);
+    if (u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b) {
+      if (typeof DecompressionStream !== "function") throw new Error("gzip decompression not supported in this browser");
+      return new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream("gzip"))).json();
+    }
+    return JSON.parse(new TextDecoder().decode(u8));
   }).then((chunk) => {
     loadedChunks.set(file, chunk);
     pendingChunks.delete(file);

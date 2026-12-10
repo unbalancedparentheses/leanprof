@@ -30,6 +30,13 @@ jobs:
         run: python3 website/build.py --out _site
       - name: Check links, anchors and images
         run: python3 website/check.py _site
+      - name: Unpack full Mathlib profile module chunks (8,624 modules, gzipped)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          curl -fsSL -o /tmp/mathlib-v4.35.0-modules.tar \
+            "https://github.com/${{ github.repository }}/releases/download/profiles-mathlib-v4.35.0/mathlib-v4.35.0-modules.tar"
+          tar -xf /tmp/mathlib-v4.35.0-modules.tar -C _site/docs/profiles/mathlib-v4.35.0-all
+          rm -f /tmp/mathlib-v4.35.0-modules.tar
       - uses: actions/configure-pages@v5
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
       - uses: actions/upload-pages-artifact@v3

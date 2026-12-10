@@ -998,15 +998,38 @@ def interopAndNewFeatureTests : StateT Nat IO Unit := do
     (lbReg && lbDiffs.size == 2 && lbDiffs[0]!.name == "array/sort" && lbDiffs[0]!.status == "regression" &&
       lbDiffs[1]!.name == "array/hash" && lbDiffs[1]!.status == "faster")
     s!"reg={lbReg} diffs={lbDiffs.map fun d => (d.name, d.status)}"
-  -- Judge with Linux hardware instruction counts (deterministic even when machine is overloaded)
+  -- Judge with Linux hardware instruction counts: reported in summary notes, and settles
+  -- overloaded paired sessions using the exact 95% sequential sign-test interval.
   let sBase : Judge.Summary := { median := 100, min := 90, max := 110, overloaded := true, instructions := some (1000000, 999000, 1001000) }
   let sFast : Judge.Summary := { median := 100, min := 90, max := 110, overloaded := true, instructions := some (950000, 949000, 951000) }
-  let sSlow : Judge.Summary := { median := 100, min := 90, max := 110, overloaded := true, instructions := some (1050000, 1049000, 1051000) }
-  let vFast := Judge.judge sBase sFast 1.0
-  let vSlow := Judge.judge sBase sSlow 1.0
-  check "judge: hardware instructions decide KEEP/DISCARD even on an overloaded machine"
-    (vFast.keep && !vSlow.keep && !vSlow.worse.isEmpty)
-    s!"fast={vFast.keep} slow={vSlow.keep} worse={vSlow.worse}"
+  let vSum := Judge.judge sBase sFast 1.0
+  check "judge: summary reports hardware instructions in notes"
+    (vSum.notes.any fun n => (n.splitOn "instructions:").length > 1) s!"notes={vSum.notes}"
+  let mkPair (candIns : Nat) : Lean.Json :=
+    let samples : Array Lean.Json := Id.run do
+      let mut out := #[]
+      for i in [:6] do
+        for off in [:2] do
+          let side := if (i + off) % 2 == 0 then "base" else "candidate"
+          let ins := if side == "base" then 1000000 else candIns
+          out := out.push <| Lean.Json.mkObj [
+            ("pair", Lean.toJson i), ("side", Lean.Json.str side),
+            ("time_ns", Lean.toJson (100000000 : Nat)), ("instructions", Lean.toJson ins),
+            ("exit_code", Lean.toJson (0 : Nat)), ("output_present", Lean.Json.bool true),
+            ("stdout_hash", Lean.Json.str "h"), ("stderr_hash", Lean.Json.str "e"), ("output_hash", Lean.Json.str "o")]
+      return out
+    Lean.Json.mkObj [
+      ("leanprof", Lean.Json.str "measure-pair"), ("version", Lean.toJson (1 : Nat)),
+      ("runs", Lean.toJson (6 : Nat)), ("scope", Lean.Json.str ""),
+      ("machine", Lean.Json.mkObj [("overloaded", Lean.Json.bool true)]),
+      ("samples", Lean.Json.arr samples)]
+  let vFast := Judge.judgePaired (mkPair 950000) 1.0
+  let vSlow := Judge.judgePaired (mkPair 1050000) 1.0
+  check "judge: paired hardware instructions decide KEEP/DISCARD even on an overloaded machine"
+    (match vFast, vSlow with
+     | .ok vf, .ok vs => vf.keep && !vf.unsettled && !vs.keep && !vs.worse.isEmpty && !vs.unsettled
+     | _, _ => false)
+    s!"fast={vFast.map (·.keep)} slow={vSlow.map fun v => (v.keep, v.worse)}"
 
 def main (args : List String) : IO UInt32 := do
   -- the retained-memory scenario, run as a child with LEANPROF_RETAINED=1

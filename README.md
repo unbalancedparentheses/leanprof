@@ -125,13 +125,10 @@ has**.
   [autoresearch loop](docs/case-studies/autoresearch-lean-compiler-backend.md)
   that made a compiler written in Lean 22% faster, merged after review.
 
-**Where it is behind:** lean-source-profiler hosts pre-published compile-time
-profiles of all of Mathlib (8,556 files); leanprof currently hosts Batteries
-and Mathlib's 40 slowest modules (and ships `leanprof html --site DIR` +
-`scripts/publish-site.py` to generate a chunked, lazy-loaded static site of
-all 8,555+ modules). Native Windows is not supported (use WSL 2), and leanprof
-is a local/CI tool rather than a hosted commit-history server like `radar` (use
-`leanprof export-radar` to feed Radar). Tiny `profile!` scopes (a few nanoseconds of work)
+**Where it is behind:** Native Windows is not supported (use WSL 2), and
+leanprof is a local/CI tool rather than a hosted commit-history server like
+`radar` (use `leanprof export-radar` to feed Radar). Tiny `profile!` scopes
+(a few nanoseconds of work)
 distort the time of the scopes around them: 8.2–9.6 points off in share on the
 `tiny` benchmark under `profile!`, 0.3–1.1 with `leanprof run --retime`, which
 compiles them out in a second run (their counts and estimates come from the
@@ -601,7 +598,7 @@ agents — beating or matching every single-purpose Lean 4 profiler:
 | **Proof-preserving experiments & autoresearch** | ✅ `experiment` (22% compiler win) | – | – | – | – | – | – | – | – |
 | **Live view, flight recorder & MCP server for agents** | ✅ `top`, `dump`, `mcp` | – | – | – | – | – | – | – | – |
 | **In the editor** | ✅ `#leanprof` + VS Code ext | – | ✅ zero-dep overlays | visualizer ext | – | – | – | – | – |
-| **Chunked static site for huge repos (all of Mathlib)** | ✅ `html --site DIR`, `publish-site.py` (hosts Batteries + Mathlib top 40) | – | ✅ hosts all 8,556 files | – | – | – | – | ✅ hosted commit DB | – |
+| **Chunked static site & hosted full-Mathlib explorer** | ✅ **hosts all 8,624 Mathlib files** (`html --site`, 2.26M ranges) | – | ✅ hosts 8,556 files | – | – | – | – | ✅ hosted commit DB | – |
 | **Native Windows** | WSL 2 only | ✅ | ✅ | ✅ | ✅ | – | ✅ | – | ✅ |
 
 **Measured speed & verdict highlights** (all reproducible via `scripts/reproduce.sh`):

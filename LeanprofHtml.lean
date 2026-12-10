@@ -416,7 +416,11 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
           let fp := str fx "file"
           if !fp.isEmpty then
             let rel := chunkRelPath fp
-            if ← (modDir / rel).pathExists then
+            let relGz := rel ++ ".gz"
+            if ← (modDir / relGz).pathExists then
+              siteMap := siteMap.push (fp, Json.str relGz)
+              siteChunksWritten := siteChunksWritten + 1
+            else if ← (modDir / rel).pathExists then
               siteMap := siteMap.push (fp, Json.str rel)
               siteChunksWritten := siteChunksWritten + 1
       else
@@ -470,10 +474,18 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
       j := j.setObjVal! "ranges" (Json.arr #[])
       let sortedScopes := allScopes.qsort fun a b =>
         ((a.getObjVal? "total_ns").toOption >>= numOf).getD 0 > ((b.getObjVal? "total_ns").toOption >>= numOf).getD 0
-      let keptScopes := (sortedScopes.extract 0 (min sortedScopes.size (min o.keep 1500))).mapIdx fun idx s =>
-        if idx < 300 then s else match s with
-          | .obj kvs => .obj ((kvs.erase "top").erase "unfolded")
-          | x => x
+      let trimTop (j : Json) : Json :=
+        let ts := arr j "top"
+        if ts.isEmpty then j
+        else
+          let first := ts[0]!
+          let op := str first "op"
+          let first := if op.length > 200 then first.setObjVal! "op" (Json.str (String.ofList (op.toList.take 200) ++ "…")) else first
+          j.setObjVal! "top" (Json.arr #[first])
+      let keptScopes := (sortedScopes.extract 0 (min sortedScopes.size (min o.keep 1500))).map fun s =>
+        match trimTop s with
+        | .obj kvs => .obj ((((kvs.erase "unfolded").erase "causes").erase "repeated").erase "instances_failed")
+        | x => x
       j := j.setObjVal! "scopes" (Json.arr keptScopes)
       if repTotal > o.keep then j := j.setObjVal! "repeated" (Json.arr ((arr j "repeated").extract 0 o.keep))
       if constTotal > o.keep then j := j.setObjVal! "constants" (Json.arr ((arr j "constants").extract 0 o.keep))

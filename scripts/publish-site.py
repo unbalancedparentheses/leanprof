@@ -193,7 +193,7 @@ def process_batch(idx, total_batches, batch_files, args, project_dir, out_dir, w
         f_ranges = by_ranges.get(fp, [])
         f_sources = extract_sources(project_dir, fp, f_scopes, f_ranges, context=args.context)
         rel = chunk_rel_path(fp)
-        chunk_path = os.path.join(mod_dir, rel)
+        chunk_path = os.path.join(mod_dir, rel + (".gz" if args.gzip_chunks else ""))
         os.makedirs(os.path.dirname(chunk_path), exist_ok=True)
         chunk_obj = {
             "file": fp,
@@ -204,8 +204,12 @@ def process_batch(idx, total_batches, batch_files, args, project_dir, out_dir, w
         }
         if len(seen_fps) == 1 and "tc_tree" in data:
             chunk_obj["tc_tree"] = data["tc_tree"]
-        with open(chunk_path, "w", encoding="utf-8") as cf:
-            json.dump(chunk_obj, cf, ensure_ascii=False, separators=(",", ":"))
+        if args.gzip_chunks:
+            with gzip.open(chunk_path, "wt", encoding="utf-8", compresslevel=9) as cf:
+                json.dump(chunk_obj, cf, ensure_ascii=False, separators=(",", ":"))
+        else:
+            with open(chunk_path, "w", encoding="utf-8") as cf:
+                json.dump(chunk_obj, cf, ensure_ascii=False, separators=(",", ":"))
 
         inline_info = dict(info)
         inline_info["decl_count"] = len(f_scopes)
@@ -314,6 +318,7 @@ def main():
     ap.add_argument("--work-dir", default="", help="Checkpoint directory (default: OUT_DIR/.work)")
     ap.add_argument("--fresh", action="store_true", help="Ignore existing checkpoints in --work-dir")
     ap.add_argument("--clean-work", action="store_true", help="Remove --work-dir after building the site")
+    ap.add_argument("--gzip-chunks", action="store_true", help="Write modules/*.json.gz (~9x smaller for static hosting)")
     ap.add_argument("project", help="Path to the Lake project directory")
     ap.add_argument("out", help="Output directory for the static site")
     args = ap.parse_args()
@@ -347,7 +352,9 @@ def main():
         print(f"  [{i + 1}/{len(batches)}] {batch[0]} .. ({len(batch)} modules, {tag}, {done_files}/{len(all_files)})", flush=True)
 
     merged = merge_summaries(summaries, args.keep)
-    summary_path = os.path.join(work_dir, "summary-elab.json")
+    summary_rel = os.path.join(".lake", "leanprof", "elab.json")
+    summary_path = os.path.join(project_dir, summary_rel)
+    os.makedirs(os.path.dirname(summary_path), exist_ok=True)
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(merged, f, ensure_ascii=False, separators=(",", ":"))
     with gzip.open(os.path.join(out_dir, "summary.json.gz"), "wt", encoding="utf-8", compresslevel=9) as f:
@@ -361,7 +368,7 @@ def main():
     ]
     if args.title:
         html_cmd.extend(["--title", args.title])
-    html_cmd.append(summary_path)
+    html_cmd.append(summary_rel)
     subprocess.run(html_cmd, cwd=project_dir, check=True)
 
     # Privacy check on index.html and summary.json.gz
@@ -378,7 +385,7 @@ def main():
     mod_count = 0
     for dp, _, fns in os.walk(os.path.join(out_dir, "modules")):
         for fn in fns:
-            if fn.endswith(".json"):
+            if fn.endswith(".json") or fn.endswith(".json.gz"):
                 mod_count += 1
                 mod_bytes += os.path.getsize(os.path.join(dp, fn))
     idx_bytes = os.path.getsize(os.path.join(out_dir, "index.html"))

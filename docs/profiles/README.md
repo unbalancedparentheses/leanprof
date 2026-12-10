@@ -13,7 +13,8 @@ repeat (see [compile time](../guide/compile-time.md#heartbeats-exact-compile-cos
 | profile | page | report | what |
 |---|---|---|---|
 | Batteries `v4.35.0` | [batteries-v4.35.0](batteries-v4.35.0/index.html) (4.5 MiB) | [elab.json.gz](batteries-v4.35.0/elab.json.gz) (1.1 MiB) | all 195 modules: 1,424 M heartbeats, 6,269 declarations and commands with cost, 14,553 term and tactic ranges |
-| Mathlib `v4.35.0`, 40 slowest modules | [mathlib-v4.35.0-slowest-40](mathlib-v4.35.0-slowest-40/index.html) (6.5 MiB) | [elab.json.gz](mathlib-v4.35.0-slowest-40/elab.json.gz) (3.2 MiB) | the 40 modules with the most CPU instructions in Radar ([list](mathlib-v4.35.0-slowest-40/modules.txt)): 16.1 G heartbeats, 7,234 declarations and commands, 20,000 ranges |
+| Mathlib `v4.35.0`, **all 8,624 modules** | [mathlib-v4.35.0-all](mathlib-v4.35.0-all/index.html) (4.9 MiB + lazy `.json.gz` chunks) | [summary.json.gz](mathlib-v4.35.0-all/summary.json.gz) (2.0 MiB) | all 8,624 modules: 261.55 G heartbeats, 532,932 declarations and commands, 2,262,367 exact term and tactic ranges (only 2 files hit `maxHeartbeats` under tracing) |
+| Mathlib `v4.35.0`, 40 slowest modules | [mathlib-v4.35.0-slowest-40](mathlib-v4.35.0-slowest-40/index.html) (6.5 MiB) | [elab.json.gz](mathlib-v4.35.0-slowest-40/elab.json.gz) (3.2 MiB) | single offline HTML of the 40 modules with the most CPU instructions in Radar ([list](mathlib-v4.35.0-slowest-40/modules.txt)): 16.1 G heartbeats, 7,234 declarations and commands, 20,000 ranges |
 
 On the website the pages are at
 `https://unbalancedparentheses.github.io/leanprof/docs/profiles/<name>/index.html`;
@@ -90,9 +91,11 @@ at the error.
   (`decreasing_tactic` 193 times, 217 M heartbeats across 25 modules;
   `get_elem_tactic`); the [case study](../case-studies/batteries.md) has the
   findings.
-- Mathlib: the definitions behind the most work are `CategoryTheory.Functor.obj`
-  (989 M heartbeats of `isDefEq` work from 539 declarations) and
-  `DFunLike.coe` (975 M from 1,452); the [case study](../case-studies/mathlib.md)
+- Mathlib (all 8,624 modules, 261.55 G heartbeats, 532,932 declarations, 2,262,367 exact ranges, profiled in 3 h 15 m on 4 pinned cores via `scripts/publish-site.py --gzip-chunks`):
+  - Costliest definitions behind `isDefEq`/`whnf`/instance/`simp` work across the whole library: `DFunLike.coe` (**6.42 G heartbeats** across 51,832 sites), `Membership.mem` (5.99 GHB across 58,586 sites), `Ring.toSemiring` (4.55 GHB across 37,799 sites), and `CommSemiring.toSemiring` (3.89 GHB across 52,210 sites).
+  - Costliest repeated tactic across all of Mathlib: `cat_disch` (**4.99 G heartbeats** across 8,519 calls).
+  - Slowest single files: `AlgebraicGeometry/Modules/Tilde.lean` (879.2 MHB), `AlgebraicGeometry/Modules/Sheaf.lean` (753.2 MHB, hits `maxHeartbeats`), `Analysis/Distribution/ContDiffMapSupportedIn.lean` (575.4 MHB), `Analysis/InnerProductSpace/Adjoint.lean` (572.0 MHB), and `Analysis/Fourier/FourierTransform.lean` (526.5 MHB).
+- Mathlib (slowest 40, offline single-file HTML): the [case study](../case-studies/mathlib.md)
   has findings on the first 20 of these modules and two candidate patches.
 - One limit shows in Mathlib's repeated work: 68 operations whose
   description Lean could not print ("failed to pretty print term") are
