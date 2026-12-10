@@ -270,7 +270,8 @@ is always nanoseconds.
   `amount`, `count`, `sites`, `where`, `path`);
 - `files`: `file`, `module`, `key` (`module M`), `total`, `elab`, `kernel`,
   `compile`, `lint`, `wall_ns` (the `lean` process, imports included, in
-  nanoseconds in either unit), `errors`;
+  nanoseconds in either unit), `errors`, `counts` (with `--counts`: this
+  file's counts are in the report) and `counts_missing` (why not, or "");
 - `tactics`: `pos`, `tactic`, `amount`, `count`;
 - `repeated`: `class`, `op`, `count`, `total`, `first_at`;
 - `constants`: as in `unfolded`, plus `module` and the exact counts
@@ -278,7 +279,9 @@ is always nanoseconds.
   `simp_failed` when nonzero.
 
 Compile reports also have `kinds`: self cost per operation kind (`class`,
-`total`), for `leanprof html`.
+`total`), for `leanprof html`, `counts` (`--counts` given, in a mode that
+records them) and `counts_missing`: for counts asked for and not recorded,
+each reason once (`reason`) with its `files`.
 
 Version 3 of `elab.json` named the costs `total_ns`, `elab_ns`, `kernel_ns`,
 `compile_ns`, `lint_ns` and the report's total `wall_ns`, even when they

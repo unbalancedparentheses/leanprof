@@ -42,6 +42,14 @@ def run (check' : String → Bool → String → StateT Nat IO Unit) : StateT Na
   let e := explainOf (report #[] #[] #[counter "lem" "simp_used" 0]) (report #[] #[] #[counter "lem" "simp_used" 41] (total := 5000))
   check "regress: a counter that went up is listed with its exact change"
     (e.counts.size == 1 && e.counts[0]!.delta? == some 41 && e.counts[0]!.isCount)
+  -- a head report whose file was profiled again without counts (issue #4): its counts are
+  -- missing, not zero, and the note says why
+  let noCounts := (report #[] #[] #[]).setObjVal! "files" (Json.arr #[Json.mkObj [("file", "F.lean"),
+    ("counts", Json.bool false), ("counts_missing", "2 errors with Lean's `diagnostics` on, 0 without")]])
+  let e := explainOf (report #[] #[] #[counter "lem" "simp_used" 41]) noCounts
+  check' "regress: counts missing for a file are not compared as zero, and the note says why"
+    (e.counts.isEmpty && e.notes.any fun n => has n "head report has none for this file" && has n "diagnostics")
+    s!"{e.counts.size} {e.notes}"
   -- nothing recorded changed: said so, with the threshold
   let e := explainOf (report #[cause "g" "unfold" 10 1] #[] #[]) (report #[cause "g" "unfold" 10 1] #[] #[] (total := 9000))
   check' "regress: no change recorded is 'cause not attributed', naming the threshold"

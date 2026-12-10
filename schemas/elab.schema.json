@@ -102,6 +102,14 @@
           "wall_ns": {
             "type": "number",
             "description": "the wall time of the file's driver (or `lean`) process, nanoseconds in either unit"
+          },
+          "counts": {
+            "type": "boolean",
+            "description": "`--counts` given and this file's counts are in the report"
+          },
+          "counts_missing": {
+            "type": "string",
+            "description": "why this file has no counts although `--counts` was given (\"\" otherwise)"
           }
         },
         "required": [
@@ -248,7 +256,30 @@
       }
     },
     "counts": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "`--counts` was given and this mode records counts (not `--compact`, not `--no-defs`)"
+    },
+    "counts_missing": {
+      "type": "array",
+      "description": "`--counts` given and no counts recorded for some files: each reason once, with its files",
+      "items": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "reason",
+          "files"
+        ]
+      }
     },
     "timing": {
       "type": "object",

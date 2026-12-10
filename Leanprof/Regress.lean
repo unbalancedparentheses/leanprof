@@ -58,6 +58,9 @@ structure Decl where
   countsCut : Std.HashSet String := {}
   /-- the report records causes per declaration (made by this version of `elab`) -/
   recorded : Bool := false
+  /-- why the report has no exact counts for this declaration's file (`--counts` asked for,
+  `files[].counts_missing`), or "" -/
+  countsMissing : String := ""
   deriving Inhabited
 
 /-- What an `elab` report says about how it was made. -/
@@ -74,10 +77,14 @@ def scopeKey (s : Json) : String :=
 
 def loadElab (j : Json) : ElabInfo := Id.run do
   let mut decls : Std.HashMap String Decl := {}
+  let uncounted : Std.HashMap String String := (jarr j "files").foldl (init := {}) fun m f =>
+    if (jstr f "counts_missing").isEmpty then m else m.insert (jstr f "file") (jstr f "counts_missing")
   for s in jarr j "scopes" do
     let k := scopeKey s
     let mut d := decls.getD k {}
-    if d.pos.isEmpty then d := { d with pos := jstr s "pos" }
+    if d.pos.isEmpty then
+      let file := String.intercalate ":" ((jstr s "pos").splitOn ":").dropLast
+      d := { d with pos := jstr s "pos", countsMissing := uncounted.getD file "" }
     d := { d with total := d.total + jnum s "total",
                   parts := #[d.parts[0]! + jnum s "elab", d.parts[1]! + jnum s "kernel",
                              d.parts[2]! + jnum s "compile", d.parts[3]! + jnum s "lint"] }
@@ -297,7 +304,9 @@ def explainDecl (bi ni : ElabInfo) (key : String) (b n : Decl) : Explanation := 
   -- cause would look new
   let both := b.recorded && n.recorded
   let work := if both then work.qsort Row.before else #[]
-  let counts := if !both then #[] else diffRows (·.1) (·.2) (countMap b) (countMap n)
+  -- counts compare only where both reports have them for this declaration's file
+  let counted := bi.counts && ni.counts && b.countsMissing.isEmpty && n.countsMissing.isEmpty
+  let counts := if !both || !counted then #[] else diffRows (·.1) (·.2) (countMap b) (countMap n)
     (fun k => b.countsCut.contains k.1) (fun k => n.countsCut.contains k.1)
   -- what the elaborator chose to do (theorems grind instantiated, simp lemmas, instances)
   -- before what it led to (definitions unfolded, by the kernel last): a kernel count is
@@ -332,6 +341,9 @@ def explainDecl (bi ni : ElabInfo) (key : String) (b n : Decl) : Explanation := 
         "so they need not add up to the change")
   if b.recorded && n.recorded && !(bi.counts && ni.counts) then
     notes := notes.push "exact unfold, instance and simp-lemma counts need `leanprof elab --counts` on both commits"
+  else if b.recorded && n.recorded && !counted then
+    let (side, why) := if !b.countsMissing.isEmpty then ("base", b.countsMissing) else ("head", n.countsMissing)
+    notes := notes.push s!"no exact counts compared: the {side} report has none for this file ({why})"
   if bi.threshold != ni.threshold then
     notes := notes.push s!"the reports were made with different thresholds ({bi.threshold} and {ni.threshold} heartbeats): what is recorded differs"
   -- declared in the profiled files: their declarations' names (keys are `File.lean name`)

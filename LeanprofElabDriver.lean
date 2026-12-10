@@ -184,6 +184,17 @@ def instrument (ranges : Ranges) (env : Environment) : Environment :=
   macroAttribute.ext.modifyState env fun s =>
     { s with table := s.table.fold (init := {}) fun t k es => t.insert k (es.map fun e => { e with value := wrapMacro e.value }) }
 
+/-- `#guard_msgs` with the command it checks run without `diagnostics` (`--counts`): Lean's
+counters are messages of that command, which `#guard_msgs` compares with the expected ones,
+so every `#guard_msgs` would fail and the file would be profiled again without counts. The
+commands it checks are tests; their counts are not reported. -/
+def quietGuardMsgs (env : Environment) : Environment :=
+  Command.commandElabAttribute.ext.modifyState env fun s =>
+    { s with table := s.table.fold (init := {}) fun t k es =>
+        t.insert k (if k != `Lean.guardMsgsCmd then es else es.map fun e =>
+          { e with value := fun stx =>
+              Command.withScope (fun sc => { sc with opts := sc.opts.setBool `diagnostics false }) (e.value stx) }) }
+
 /-! ## Printing traces as `lean --json` does -/
 
 /-- Classes whose descriptions `leanprof elab` reads (see `keepsText` there). -/
@@ -496,12 +507,18 @@ def run (a : Args) : IO UInt32 := do
     for c in [`Meta.isDefEq.delta.unfoldLeft, `Meta.isDefEq.delta.unfoldRight,
               `Meta.isDefEq.delta.unfoldLeftRight, `Meta.Tactic.simp.rewrite] do
       opts := opts.setBool (`trace ++ c) true
-    if a.counts then opts := opts.setBool `diagnostics true |>.set `diagnostics.threshold (0 : Nat)
   -- `--why`: every recursive definition whose termination measure Lean had to search for
   -- says which it found; every `simp` says which lemmas it used (`tactic.simp.trace`, set
   -- per call by `wrapTactic`)
   if a.why then opts := opts.setBool `showInferredTerminationBy true
   if let some s := setup? then opts := opts.mergeBy (fun _ _ v => v) s.options.toOptions
+  -- `--counts`: Lean's counters, set after the package's options so that they win. They are
+  -- extra messages, so a warning they bring out (or any other) must not become an error with
+  -- the package's `warningAsError`: an error would make `leanprof elab` profile the file
+  -- again without them (issue #4)
+  let counting := !a.compact && a.defs && a.counts
+  if counting then
+    opts := opts.setBool `diagnostics true |>.set `diagnostics.threshold (0 : Nat) |>.setBool `warningAsError false
   opts := Elab.async.setIfNotSet opts true
   opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts true
   if let some s := setup? then s.dynlibs.forM Lean.loadDynlib
@@ -516,7 +533,8 @@ def run (a : Args) : IO UInt32 := do
   if a.compact then opts' := opts'.setBool compactOpt true
   if a.why then opts' := opts'.setBool whyOpt true
   let ranges : Ranges ← IO.mkRef #[]
-  let cmdState := Command.mkState (instrument ranges env) {} opts'
+  let env := instrument ranges env
+  let cmdState := Command.mkState (if counting then quietGuardMsgs env else env) {} opts'
   let cmdState := { cmdState with infoState.enabled := true }
   let first ← Language.Lean.processCommands inputCtx parserState cmdState
   let c : Ctx := { fm := inputCtx.fileMap, src := input, hb := a.heartbeats, fullNames := a.defs, compact := a.compact,

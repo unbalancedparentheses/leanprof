@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""End-to-end test of `leanprof elab --counts` on a package whose lakefile sets
+`warningAsError = true` (issue #4).
+
+The package has three modules:
+
+- `Proj/W.lean`: a command that warns only when Lean's `diagnostics` is on, as
+  some of Lean's own output does. With the package's `warningAsError`, that
+  warning was an error, so the file was profiled again without counts;
+- `Proj/A.lean`: `#guard_msgs` around an `#eval`. The counters Lean prints are
+  messages of the command, so `#guard_msgs` failed and the file lost its
+  counts the same way;
+- `Proj/N.lean`: a nested inductive type, which Lean fails to elaborate with
+  `diagnostics` on (`Unknown constant _nested...rec`): its counts are still
+  missing, and the report must say why.
+
+Checks: W and A have their counts, with the driver and (W) with `lean`; N has
+none, and the text, stderr and the JSON (`counts_missing`, per file and
+grouped) say why; `--compact --counts` says it records none. CI runs it; run it
+from anywhere: python3 scripts/counts-check.py [path/to/leanprof]
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LP = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, ".lake", "build", "bin", "leanprof")
+
+failures = 0
+
+
+def check(what, ok, detail=""):
+    global failures
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        failures += 1
+        print("     " + str(detail)[:3000])
+
+
+FILES = {
+    "lakefile.lean": """import Lake
+open Lake DSL
+package proj where
+  leanOptions := #[⟨`warningAsError, true⟩]
+@[default_target] lean_lib Proj
+""",
+    "Proj.lean": "import Proj.A\nimport Proj.W\nimport Proj.N\n",
+    "Proj/W.lean": """import Lean
+open Lean Elab Command in
+/-- Warns only when Lean's `diagnostics` is on. -/
+elab "#warn_if_diag" : command => do
+  if diagnostics.get (← getOptions) then logWarning "diagnostics are on"
+def w (n : Nat) : Nat := n + 2
+#warn_if_diag
+theorem w_pos (n : Nat) : w n > 1 := by simp [w]
+""",
+    "Proj/A.lean": """def f (n : Nat) : Nat := n + 1
+theorem f_pos (n : Nat) : f n > 0 := by simp [f]
+/-- info: 3 -/
+#guard_msgs in
+#eval f 2
+""",
+    "Proj/N.lean": """inductive T where | node : List T → T
+def T.size : T → Nat
+  | .node ts => 1 + (ts.attach.map fun ⟨t, _⟩ => t.size).sum
+""",
+}
+
+
+def elab(d, *args):
+    p = subprocess.run([LP, "elab", "--heartbeats", "--out", "elab.json", *args], cwd=d,
+                       capture_output=True, text=True)
+    try:
+        j = json.load(open(os.path.join(d, "elab.json")))
+    except (OSError, ValueError):
+        j = {}
+    return p, j
+
+
+def files(j):
+    return {f["file"]: f for f in j.get("files", [])}
+
+
+def counted_names(j):
+    return {c["name"] for c in j.get("constants", []) if any(k in c for k in ("unfolds", "instances", "simp_used"))}
+
+
+d = tempfile.mkdtemp(prefix="leanprof-counts.")
+try:
+    shutil.copy(os.path.join(ROOT, "lean-toolchain"), d)
+    for name, text in FILES.items():
+        os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+    b = subprocess.run(["lake", "build"], cwd=d, capture_output=True, text=True)
+    check("the package builds (warningAsError on, no warning without diagnostics)", b.returncode == 0, b.stdout + b.stderr)
+
+    p, j = elab(d, "--counts", "Proj/W.lean", "Proj/A.lean", "Proj/N.lean")
+    fs = files(j)
+    w, a, n = fs.get("Proj/W.lean", {}), fs.get("Proj/A.lean", {}), fs.get("Proj/N.lean", {})
+    check("driver: a warning only diagnostics brings out is not an error with warningAsError, and the file keeps its counts",
+          w.get("errors") == 0 and w.get("counts") is True and w.get("counts_missing") == "", w)
+    check("driver: #guard_msgs does not see the counters, and the file keeps its counts",
+          a.get("errors") == 0 and a.get("counts") is True and a.get("counts_missing") == "", a)
+    check("driver: counts recorded (instances used)", len(counted_names(j)) > 0, j.get("constants", [])[:5])
+    reason = n.get("counts_missing", "")
+    check("a file Lean fails with diagnostics on: no counts, and why, in its entry",
+          n.get("counts") is False and "diagnostics" in reason and "Unknown constant" in reason, n)
+    check("... and grouped in counts_missing",
+          j.get("counts_missing") == [{"reason": reason, "files": ["Proj/N.lean"]}], j.get("counts_missing"))
+    check("... and in the text report", "no exact counts (--counts) for 1 of 3 files" in p.stdout and reason in p.stdout
+          and "Proj/N.lean" in p.stdout.split("no exact counts")[1], p.stdout[-1500:])
+    check("... and on stderr as it happens", "Proj/N.lean: " in p.stderr and "no exact counts for it" in p.stderr, p.stderr)
+
+    p, j = elab(d, "--no-driver", "--counts", "Proj/W.lean")
+    w = files(j).get("Proj/W.lean", {})
+    check("lean: the package's warningAsError is off for counting too (a setup of its own)",
+          w.get("errors") == 0 and w.get("counts") is True and j.get("counts_missing") == [], (w, p.stderr[-1500:]))
+    setup = os.path.join(d, ".lake", "leanprof", "setup", "Proj.W.counting.setup.json")
+    check("lean: the counting setup keeps the package's other settings and turns warningAsError off",
+          os.path.exists(setup) and json.load(open(setup)).get("options", {}).get("warningAsError") is False
+          and json.load(open(setup)).get("name") == "Proj.W", setup)
+
+    p, j = elab(d, "--compact", "--counts", "Proj/A.lean")
+    miss = j.get("counts_missing") or [{}]
+    check("--compact --counts: says it records no counts, in the JSON",
+          "--compact" in miss[0].get("reason", "") and miss[0].get("files") == ["Proj/A.lean"]
+          and files(j).get("Proj/A.lean", {}).get("counts") is False, j.get("counts_missing"))
+    check("--compact --counts: and in the text and on stderr",
+          "no exact counts (--counts) for 1 of 1 file" in p.stdout and "--counts: `--compact`" in p.stderr,
+          p.stdout[-800:] + p.stderr[-800:])
+
+    p, j = elab(d, "Proj/A.lean")
+    check("without --counts: nothing said about counts",
+          j.get("counts_missing") == [] and "no exact counts" not in p.stdout
+          and files(j).get("Proj/A.lean", {}).get("counts_missing") == "", j.get("counts_missing"))
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+
+print(f"counts-check: {failures} failure(s)" if failures else "counts-check: all passed")
+sys.exit(1 if failures else 0)

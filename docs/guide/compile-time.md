@@ -170,9 +170,25 @@ Besides `trace.profiler`, `elab` turns on, for the files it elaborates:
 
 `--counts` is off by default because `diagnostics` slows elaboration down by
 up to 2× (it also changes the heartbeat counts, so compare reports made with
-the same options). If Lean fails on a file only with `diagnostics` on (Lean
-4.35 does on some nested inductive types), `elab` profiles that file again
-without it and says so.
+the same options). The counters are extra messages, so the counting run
+keeps them from failing a file that builds: it turns the package's
+`warningAsError` off (a warning they bring out stays a warning; with the
+driver, and with `lean` through a setup file of its own under
+`.lake/leanprof/setup`, since a setup file's options override `-D`), and with
+the driver `#guard_msgs` checks its command with `diagnostics` off (the
+counters would not match the expected messages). Warnings are therefore not
+counted as errors in a counting run, even with `warningAsError`. If Lean
+still fails on a file only with `diagnostics` on (Lean 4.34 and 4.35 do on
+some nested inductive types; with `lean` instead of the driver, so does
+`#guard_msgs`), `elab` profiles that file again without it.
+
+Counts that were asked for and are missing are never dropped silently: the
+text report ends with "no exact counts (--counts) for N of M files" and the
+reason for each group of files, and `elab.json` has the same in
+`counts_missing` (`reason`, `files`) and per file (`counts`,
+`counts_missing`). `--compact` and `--no-defs` record no counts at all, and
+say so. `compare` does not compare the counts of a declaration whose file
+has none in either report, and says why.
 
 Costs of different constants overlap (unfolding `f` can unfold `g`); a
 constant unfolded again inside its own unfolding is counted but not charged

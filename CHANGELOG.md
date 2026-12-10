@@ -53,6 +53,24 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   checks the renaming and the refusals; the regress golden check
   (`scripts/regress-check.py`) still renders its version-3 fixtures
   unchanged.
+- `elab --counts` lost its counts without saying so (#4). Three causes:
+  `--compact` (and `--no-defs`) records no counts, and dropped `--counts`
+  silently; the counters are messages, so `#guard_msgs` around an `#eval`
+  failed with them; and a warning they bring out became an error with the
+  package's `warningAsError`. In the last two cases `elab` profiled the
+  file again without `diagnostics` and said only "errors with `diagnostics`
+  on" on stderr, while `elab.json` still had `"counts": true`. The counting
+  run now turns `warningAsError` off after the package's options (the
+  driver; `lean` gets a setup file of its own, as a setup's options
+  override `-D`), and the driver runs the command under `#guard_msgs` with
+  `diagnostics` off. Counts still missing are reported with the reason, in
+  the text ("no exact counts (--counts) for N of M files", per reason) and
+  in `elab.json` (`counts_missing` grouped by reason, `counts` and
+  `counts_missing` per file); `compare` does not compare a declaration's
+  counts where either report has none for its file, and says why. New
+  `scripts/counts-check.py` (in CI) covers a package with
+  `warningAsError`, `#guard_msgs`, a nested inductive type (Lean still
+  fails on it with `diagnostics` on: reported) and `--compact`.
 
 ### `elab --why`: unfold your own wrapper first
 

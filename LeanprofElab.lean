@@ -440,6 +440,8 @@ structure FileCost where
   errors : Nat := 0
   /-- The first error: `line: message`. -/
   firstError : String := ""
+  /-- With `--counts`: why this file has no counts (profiled again without them), or "". -/
+  countsMissing : String := ""
 
 /-- One source range's elaborations: inclusive cost, how many times, what it is. -/
 structure RangeCost where
@@ -922,7 +924,8 @@ def traceArgs (o : Opts) : Array String := Id.run do
     args := args ++ #["-Dweak.trace.Meta.isDefEq.delta.unfoldLeft=true",
       "-Dweak.trace.Meta.isDefEq.delta.unfoldRight=true", "-Dweak.trace.Meta.isDefEq.delta.unfoldLeftRight=true",
       "-Dweak.trace.Meta.Tactic.simp.rewrite=true", "-Dpp.fullNames=true"]
-    if o.diagnostics then args := args ++ #["-Ddiagnostics=true", "-Ddiagnostics.threshold=0"]
+    -- (`warningAsError`: see `countingSetup`)
+    if o.diagnostics then args := args ++ #["-Ddiagnostics=true", "-Ddiagnostics.threshold=0", "-DwarningAsError=false"]
   -- (no `tactic.simp.trace` here: set for the whole file it stops Lean at a `simp` with an
   -- antiquotation; the driver sets it per call)
   if o.why then args := args.push "-DshowInferredTerminationBy=true"
@@ -1057,6 +1060,21 @@ def setupFile (file module : String) (reuse : Bool := false) : IO (Option FilePa
   if reuse then IO.FS.writeFile keyFile key
   return some saved
 
+/-- For `lean` counting (`--counts`), `setup` with the counters on and the package's
+`warningAsError` off: a setup file's options override `lean -D...`, and the counters are
+extra messages, so a warning they bring out must not become an error (which would make the
+file be profiled again without them; issue #4). The driver sets the same itself. Written
+under `.lake/leanprof/setup`, next to the setups `setupFile` saves. -/
+def countingSetup (setup : FilePath) (module : String) : IO FilePath := do
+  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile setup))
+  let opts := (j.getObjVal? "options").toOption.getD (Json.mkObj [])
+  let opts := ((opts.setObjVal! "diagnostics" (Json.bool true)).setObjVal! "diagnostics.threshold" (toJson (0 : Nat)))
+    |>.setObjVal! "warningAsError" (Json.bool false)
+  let out : FilePath := ".lake" / "leanprof" / "setup" / (module ++ ".counting.setup.json")
+  IO.FS.createDirAll (".lake" / "leanprof" / "setup")
+  IO.FS.writeFile out (j.setObjVal! "options" opts).compress
+  return out
+
 /-- Elaborate one file and fold its trace into a fresh accumulator; its
 messages are read as Lean prints them, so a large trace is never held whole. -/
 partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Acc := do
@@ -1066,9 +1084,12 @@ partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Ac
   -- a built module is elaborated as Lake does: with its setup (module name, the package's
   -- `leanOptions`, the exact imported files)
   let setup ← if o.setup then setupFile file module (reuse := o.sinceLast) else pure none
-  let setupArgs := match setup with | some s => #["--setup", s.toString] | none => #[]
   -- the driver when it can (exact ranges), else `lean`, with the same options
   let exact := o.driver && !le.driver.isEmpty
+  let setup ← match setup with
+    | some s => if !exact && o.defs && o.diagnostics then some <$> countingSetup s module else pure (some s)
+    | none => pure none
+  let setupArgs := match setup with | some s => #["--setup", s.toString] | none => #[]
   let t0 ← IO.monoNanosNow
   let child ← IO.Process.spawn {
     cmd := if exact then le.driver else le.lean,
@@ -1127,9 +1148,14 @@ partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Ac
     if (b.files[0]?.map (·.2.errors)).getD (0 : Nat) < errors then return b
   if errors > 0 && o.defs && o.diagnostics then
     let b ← profileFile le { o with diagnostics := false } file module
-    if (b.files[0]?.map (·.2.errors)).getD (0 : Nat) < errors then
-      IO.eprintln s!"leanprof: {file}: errors with `diagnostics` on, profiled without it (no exact unfold counts)"
-      return b
+    let without := (b.files[0]?.map (·.2.errors)).getD (0 : Nat)
+    if without < errors then
+      let first := (a.files[0]?.map (·.2.firstError)).getD ""
+      let first := String.ofList (((first.splitOn "\n").head!.trimAscii.toString).toList.take 160)
+      let why := s!"{errors} {if errors == 1 then "error" else "errors"} with Lean's `diagnostics` on, {without} without " ++
+        s!"(the first: {first}): profiled again without them"
+      IO.eprintln s!"leanprof: {file}: {why}, so no exact counts for it"
+      return { b with files := b.files.modify 0 fun (k, f) => (k, { f with countsMissing := why }) }
   return a
 
 /-- Profile `files` with `jobs` Lean processes at a time; results in the order of `files`. -/
@@ -1521,6 +1547,13 @@ def main (argv : List String) : IO UInt32 := do
       IO.eprintln s!"leanprof: elaborating with `lean` ({why}): tactics are placed by their text, terms are not timed{if o.compact then "; --compact needs the driver, so this is a full profile" else ""}"
       pure le
   let o := if le.driver.isEmpty then { o with compact := false } else if o.compact then { o with defs := false } else o
+  -- `--counts` this mode does not record: said in the text and the report, never dropped silently
+  let countsOff : String :=
+    if !o.diagnostics then ""
+    else if o.compact then "`--compact` times commands, terms and tactics only and records no counts: profile without `--compact` for them"
+    else if !o.defs then "`--no-defs` records no counts: profile without `--no-defs` for them"
+    else ""
+  unless countsOff.isEmpty do IO.eprintln s!"leanprof: --counts: {countsOff}"
   let mut files : Array (String × String) := o.files.map fun f => (f, moduleOfFile f)
   if o.project then
     let mods ← projectModules
@@ -1672,6 +1705,19 @@ def main (argv : List String) : IO UInt32 := do
     IO.println "\n  simp lemmas tried most without success (exact counts)"
     for (s, c) in simpFailed.toList.take (min 10 o.top) do
       IO.println s!"  {pad (groupDigits (c.diag.getD "simp_failed" 0)) 10} of {pad (groupDigits (c.diag.getD "simp_tried" 0)) 10} {userName s}{whereOf s}"
+  -- `--counts` and files without them: why, grouped by reason (`counts_missing`)
+  let countsWhy (c : FileCost) : String := if !o.diagnostics then "" else if !countsOff.isEmpty then countsOff else c.countsMissing
+  let missing : Array (String × Array String) := (acc.files.qsort (·.1 < ·.1)).foldl (init := #[]) fun m (f, c) =>
+    let why := countsWhy c
+    if why.isEmpty then m else match m.findIdx? (·.1 == why) with
+      | some i => m.modify i fun (w, fs) => (w, fs.push f)
+      | none => m.push (why, #[f])
+  unless missing.isEmpty do
+    let n := missing.foldl (· + ·.2.size) 0
+    IO.println s!"\n  no exact counts (--counts) for {n} of {acc.files.size} {if acc.files.size == 1 then "file" else "files"}:"
+    for (why, fs) in missing do
+      IO.println s!"    {why}"
+      IO.println s!"      {", ".intercalate (fs.toList.take 5)}{if fs.size > 5 then s!" and {fs.size - 5} more" else ""}"
   -- for #leanprof and compare
   let constJson (s : String) (kind : String) (amount : Float) (count : Nat) : List (String × Json) :=
     let l := locOf s
@@ -1755,6 +1801,8 @@ def main (argv : List String) : IO UInt32 := do
     ("total", toJson c.total), ("elab", toJson c.elaboration), ("kernel", toJson c.kernel),
     ("compile", toJson c.compile), ("lint", toJson c.lint), ("wall_ns", toJson c.wallNs),
     ("errors", toJson c.errors), ("first_error", Json.str c.firstError),
+    -- `--counts`: whether this file's counts are in the report, and why not
+    ("counts", Json.bool (o.diagnostics && (countsWhy c).isEmpty)), ("counts_missing", Json.str (countsWhy c)),
     ("repeated", topOf (fileReps.getD f #[])),
     ("unfolded", topOf (((fileConsts.getD f {}).toArray.filter (·.2.2.1 > 0)).map fun (s, (kind, x, t, n)) =>
       (x, Json.mkObj (constJson s kind x t |>.map fun (k, v) => if k == "sites" then (k, toJson n) else (k, v)))))]
@@ -1786,6 +1834,8 @@ def main (argv : List String) : IO UInt32 := do
           ("kind", Json.str (if c.tactic then "tactic" else "term")), ("syntax", Json.str c.src.kind),
           ("text", Json.str c.src.text), ("amount", toJson c.total), ("count", toJson c.count)])),
       ("threshold", toJson o.thresholdValue), ("counts", Json.bool (o.defs && o.diagnostics)),
+      -- `--counts` asked for and not recorded: why (each reason once, with its files)
+      ("counts_missing", Json.arr (missing.map fun (why, fs) => Json.mkObj [("reason", Json.str why), ("files", toJson fs)])),
       -- `--why`: Lean's `simp only` list for each `simp` call
       -- every file elaborated to its end: costs of a file with an error stop at it, so an
       -- incomplete profile must never count as fewer heartbeats
