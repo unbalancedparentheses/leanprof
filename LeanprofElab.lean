@@ -1153,7 +1153,8 @@ def overridesForced (name value : String) : Bool :=
 /-- The `set_option`s of `forcedOptions o` in `file` that change them, as (option, line):
 `lean` lets a file's `set_option` win over `-D` and the setup's options. Read with Lean's
 own parser, by the driver (`--set-options`: the file's imports and setup loaded, its commands
-parsed as `lean` parses them; a value on another line, notation). An error says why they
+parsed as `lean` parses them, a value on another line, notation; none of them run but those
+that decide how the rest parses, so read before the file is elaborated). An error says why they
 could not all be read: no driver for this Lean, or a command that did not parse without
 elaborating the file. A `set_option` a macro writes is not seen. When the driver elaborates,
 it keeps the options whatever the file sets, and reports a change made otherwise
@@ -1195,7 +1196,8 @@ def overrideWhy (exact : Bool) (over : Array (String × Nat)) : String :=
 messages are read as Lean prints them, so a large trace is never held whole.
 Elaborated again when the first try failed for a reason of leanprof's (see
 below); `profileFile` checks how the one kept was elaborated. -/
-partial def elaborateFile (le : LeanEnv) (o : Opts) (file module : String) : IO Acc := do
+partial def elaborateFile (le : LeanEnv) (o : Opts) (file module : String)
+    (scanned : Option (Array (String × Nat) × String) := none) : IO Acc := do
   let source ← try IO.FS.readFile file catch _ => pure ""
   let src := (source.splitOn "\n").toArray
   let scale : Float := if o.heartbeats then 1 else 1e9
@@ -1208,6 +1210,23 @@ partial def elaborateFile (le : LeanEnv) (o : Opts) (file module : String) : IO 
     | some s => if !exact && !(setupOverrides o).isEmpty then some <$> profileSetup s module (setupOverrides o) else pure (some s)
     | none => pure none
   let setupArgs := match setup with | some s => #["--setup", s.toString] | none => #[]
+  -- with `lean`, the options the profile needs that the file changes, read from its source
+  -- before it is elaborated (`fileOverrides`: parsed, nothing run): a file that keeps Lean's
+  -- counters off is elaborated once, without them, and the commands it runs run once
+  let scan ← if exact then pure none else match scanned with
+    | some (over, unchecked) =>
+      pure (some (over.filter fun (k, _) => (forcedOptions o).contains k, unchecked))
+    | none => match ← fileOverrides le o file setupArgs with
+      | .ok over => pure (some (over, ""))
+      | .error e => pure (some (#[], s!"its `set_option`s could not be checked ({e})"))
+  if let some (over, unchecked) := scan then
+    let diagOver := over.filter (·.1.startsWith "diagnostics")
+    if o.defs && o.diagnostics && (!diagOver.isEmpty || !unchecked.isEmpty) then
+      let why := (if unchecked.isEmpty then overrideWhy false diagOver else unchecked) ++
+        s!": its counts {if unchecked.isEmpty then "would be" else "may be"} incomplete, so it was profiled without them"
+      IO.eprintln s!"leanprof: {file}: {why}, so no exact counts for it"
+      let b ← elaborateFile le { o with diagnostics := false } file module (some (over, unchecked))
+      return { b with files := b.files.modify 0 fun (k, f) => (k, { f with countsMissing := why }) }
   let t0 ← IO.monoNanosNow
   let child ← IO.Process.spawn {
     cmd := if exact then le.driver else le.lean,
@@ -1257,17 +1276,13 @@ partial def elaborateFile (le : LeanEnv) (o : Opts) (file module : String) : IO 
   let a := { a with files := a.files.modify 0 fun (k, f) => (k, { f with wallNs := t1 - t0 }), src := #[], srcSq := #[] }
   -- the options the profile needs, changed by the file: as the driver saw it (it keeps them
   -- against `set_option`), else as the source spells it out
-  let (over, unchecked) ← if exact then pure (← overridden.get, "") else
-    match ← fileOverrides le o file setupArgs with
-    | .ok over => pure (over, "")
-    | .error e => pure (#[], s!"its `set_option`s could not be checked ({e})")
+  let (over, unchecked) := scan.getD (← overridden.get, "")
   let a := { a with overridden := over, optionsUnchecked := unchecked }
-  -- `--counts`, and the file turned Lean's counters off for some commands: profiled again
-  -- without them, and said so (issue #4)
+  -- `--counts`, and code of the file turned Lean's counters off for some commands, as the
+  -- driver saw it (only once it ran): profiled again without them, and said so (issue #4)
   let diagOver := over.filter (·.1.startsWith "diagnostics")
-  if o.defs && o.diagnostics && (!diagOver.isEmpty || !unchecked.isEmpty) then
-    let why := (if unchecked.isEmpty then overrideWhy exact diagOver else unchecked) ++
-      s!": its counts {if unchecked.isEmpty then "would be" else "may be"} incomplete, so it was profiled again without them"
+  if exact && o.defs && o.diagnostics && !diagOver.isEmpty then
+    let why := overrideWhy exact diagOver ++ ": its counts would be incomplete, so it was profiled again without them"
     IO.eprintln s!"leanprof: {file}: {why}, so no exact counts for it"
     let b ← elaborateFile le { o with diagnostics := false } file module
     return { b with files := b.files.modify 0 fun (k, f) => (k, { f with countsMissing := why }) }
@@ -1286,7 +1301,7 @@ partial def elaborateFile (le : LeanEnv) (o : Opts) (file module : String) : IO 
     let b ← elaborateFile le { o with setup := false } file module
     if (b.files[0]?.map (·.2.errors)).getD (0 : Nat) < errors then return b
   if errors > 0 && o.defs && o.diagnostics then
-    let b ← elaborateFile le { o with diagnostics := false } file module
+    let b ← elaborateFile le { o with diagnostics := false } file module scan
     let without := (b.files[0]?.map (·.2.errors)).getD (0 : Nat)
     if without < errors then
       let first := (a.files[0]?.map (·.2.firstError)).getD ""

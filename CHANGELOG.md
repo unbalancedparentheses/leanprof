@@ -72,6 +72,16 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   `binDir` deeper than its `buildDir`; and a prebuilt path dependency on
   another filesystem (/dev/shm) than the project, put back byte for byte,
   and with `cp` failing on its second object.
+  A dependency whose build directory is inside the root's (`buildDir =
+  "bld"`, a path dependency at `bld/dep`) lost its prebuilt objects with
+  `--no-deps`: the root's stash took them before the dependency's objects
+  were listed, and the clean-up then deleted them as new. Every package is
+  now recorded, and every kept package's objects listed, before anything is
+  set aside; and every scan of a build directory (setting aside, listing,
+  putting back, forgetting Lake's records, `doctor`) leaves alone the build
+  directories of the other packages inside it, so each package's objects are
+  handled by its own scan only. `scripts/interrupt-check.py` covers it with
+  `--no-deps` (also when the link fails) and without.
 - `explain --static` counted the copies of a function once per caller (#9):
   `readPinned` and `checkStep` each "confirmed" the 117 copies (403.8 MiB)
   that the run counted in `Sha256.pad`, which both call. A flag found
@@ -129,8 +139,14 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   counts and `counts_missing` says which option, on which line. With
   `lean`, the file's `set_option`s are read by Lean's own parser (the
   driver's `--set-options`: the file's imports and setup loaded, every
-  command parsed as `lean` parses it, those that do the file's work not
-  run), not by a scan of lines, which missed a value on the next line;
+  command parsed as `lean` parses it), not by a scan of lines, which missed
+  a value on the next line. Nothing of the file is run there but what
+  decides how the rest parses, with Lean's own elaborators (`namespace`,
+  `section`, `end`, `open`, and the parser a `syntax`, `notation`, `macro`
+  or `elab` declares, not its rules); an imported command ran there too
+  before, so its effects (a file written) happened twice. And the options
+  are read before the file is elaborated, so a file that turns the counters
+  off is elaborated once, without them, not once with and again without;
   when they cannot all be read (no driver for that Lean, a command that
   does not parse without elaborating the file), the file's counts and
   times are said to be missing, with why. Under `#guard_msgs`, a `set_option
@@ -188,7 +204,15 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   1 s declaration made a declaration at a time against 4 s in parallel
   showed a 300% regression): it now uses the same rule, shows both reports
   and says why they are not compared (`incomparable` in the page's data).
-  New `scripts/check-html-incomparable.py` (CI).
+  `report-md` (the pull-request comment) did not check at all: it showed
+  +319.86% between a sequential and a parallel time profile, and given a
+  heartbeat profile against a time profile it wrote 10,179,207 heartbeats
+  as 10.18 ms, exiting 0 both times. It now uses the same rule
+  (`Leanprof.Regress.elabIncomparable`, shared by the three): the comment
+  says the compile costs were not compared and why, writes neither side's
+  cost, and `report-md` exits 2 (the GitHub Action posts the comment and
+  fails). New `scripts/check-html-incomparable.py` (CI) checks `compare`,
+  `html` and `report-md` on the same pairs.
 
 ### `elab --why`: unfold your own wrapper first
 

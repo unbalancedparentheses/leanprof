@@ -32,6 +32,11 @@ And `Proj/G.lean`: `#guard_msgs` around `set_option maxHeartbeats ... in` a
 counters; the `set_option ... in` there must not turn them back on (the
 guard would fail on them, and the file be profiled again without counts).
 
+And `Proj/U.lean`: an imported command (`Proj/Effect.lean`) that appends to a
+file, then notation the file declares and opens, then `set_option diagnostics
+false`: with `--no-driver` the option is found, and the command runs exactly
+once (reading the options parses commands, it does not run them).
+
 Checks: W and A have their counts, with the driver and (W) with `lean`; N has
 none, and the text, stderr and the JSON (`counts_missing`, per file and
 grouped) say why; `--compact --counts` says it records none; S and C as above. CI runs it; run it
@@ -65,7 +70,30 @@ package proj where
   leanOptions := #[⟨`warningAsError, true⟩]
 @[default_target] lean_lib Proj
 """,
-    "Proj.lean": "import Proj.A\nimport Proj.W\nimport Proj.N\nimport Proj.S\nimport Proj.C\nimport Proj.M\nimport Proj.G\n",
+    "Proj.lean": "import Proj.A\nimport Proj.W\nimport Proj.N\nimport Proj.S\nimport Proj.C\nimport Proj.M\nimport Proj.G\nimport Proj.U\n",
+    "Proj/Effect.lean": """import Lean
+open Lean Elab Command
+/-- Appends `x` to the file `LEANPROF_EFFECT` names: an effect outside Lean. -/
+elab "append_x" : command => do
+  if let some f ← IO.getEnv "LEANPROF_EFFECT" then
+    IO.FS.withFile f .append fun h => h.putStr "x"
+namespace Eff
+scoped notation "⟪" a "⟫" => a + 1
+end Eff
+""",
+    "Proj/U.lean": """import Proj.Effect
+append_x
+infixl:65 " +++ " => Nat.add
+syntax "seven" : term
+macro_rules | `(seven) => `(7)
+open Eff in
+def u (n : Nat) : Nat := ⟪n +++ seven⟫
+open Eff
+theorem u_eq (n : Nat) : u n = ⟪n +++ 7⟫ := rfl
+set_option diagnostics
+  false
+theorem u_pos (n : Nat) : u n > 7 := by simp [u]
+""",
     "Proj/M.lean": """set_option diagnostics
   false
 def m (n : Nat) : Nat := n + 6
@@ -193,6 +221,31 @@ try:
     check("lean: set_option diagnostics with its value on the next line wins: no counts, and why",
           f.get("counts") is False and "`diagnostics` (line 1)" in reason
           and j.get("counts_missing") == [{"reason": reason, "files": ["Proj/M.lean"]}], (f, p.stderr[-1500:]))
+
+    # an imported command with an effect outside Lean (it appends to a file): reading the
+    # file's options with `--no-driver` parses it and does not run it, so profiling the file
+    # runs it once, in `lean`; notation the file declares (infix, syntax with its rules) or
+    # opens (scoped, imported) is parsed as `lean` parses it, so the option after it is seen
+    effect = os.path.join(d, "effect.txt")
+    for what, flags in (("lean", ["--no-driver"]), ("driver", [])):
+        if os.path.exists(effect):
+            os.remove(effect)
+        os.environ["LEANPROF_EFFECT"] = effect
+        try:
+            p, j = elab(d, *flags, "--counts", "Proj/U.lean")
+        finally:
+            del os.environ["LEANPROF_EFFECT"]
+        ran = open(effect).read() if os.path.exists(effect) else ""
+        check(f"{what}: an imported command that appends to a file runs exactly once", ran == "x",
+              (ran, p.stderr[-1500:]))
+        f = files(j).get("Proj/U.lean", {})
+        if flags:
+            reason = f.get("counts_missing", "")
+            check("lean: the options are read past notation the file declares and opens: no counts, and why",
+                  f.get("counts") is False and "`diagnostics` (line 10)" in reason, (f, p.stderr[-1500:]))
+        else:
+            check("driver: the file keeps its counts", f.get("counts") is True and f.get("errors") == 0,
+                  (f, p.stderr[-1500:]))
 
     p, j = elab(d, "--counts", "Proj/G.lean")
     f = files(j).get("Proj/G.lean", {})

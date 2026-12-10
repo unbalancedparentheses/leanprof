@@ -31,7 +31,9 @@ knows where the `buildDir` is).
 And a prebuilt path dependency on another filesystem than the project
 (/dev/shm): its objects are set aside by copying (a rename fails, EXDEV) and
 come back byte for byte; when setting them aside fails partway, no normal
-object of any package is removed.
+object of any package is removed. And a prebuilt path dependency whose build
+directory is inside the root's (`bld/dep` in `buildDir = "bld"`): `--no-deps`
+keeps its objects byte for byte, even when the link fails.
 
 "Normal" is checked by running the program with LEANPROF_JSON set: an
 instrumented build writes a report, a normal one does not.
@@ -325,6 +327,82 @@ for config in ((".lake/build", ".lake/build"), ("bld", "out"), ("bld", "out", "a
         shutil.rmtree(base, ignore_errors=True)
 
 
+def objects(build, skip=None):
+    """Each compiled object (and Lake's record of it) under `build`, except under `skip`, with its bytes."""
+    out = {}
+    for d, _, fs in os.walk(build):
+        if skip and (d == skip or d.startswith(skip + os.sep)):
+            continue
+        for f in fs:
+            if ".c.o" in f:
+                out[os.path.relpath(os.path.join(d, f), build)] = open(os.path.join(d, f), "rb").read()
+    return out
+
+
+def nested_dep_checks():
+    """A prebuilt path dependency whose build directory is inside the root's
+    (`buildDir = "bld"`, the dependency at `bld/dep`): with `--no-deps`, its
+    objects and Lake's records of them stay byte for byte, after a run that
+    works and after one whose link fails; without it, they come back byte for
+    byte. Setting aside or putting back the root's build must leave alone the
+    dependency's build inside it."""
+    base = tempfile.mkdtemp(prefix="leanprof-nested-")
+    try:
+        proj = os.path.join(base, "proj")
+        dep = os.path.join(proj, "bld", "dep")
+        os.makedirs(dep)
+        with open(os.path.join(dep, "lakefile.toml"), "w") as f:
+            f.write('name = "dep"\n\n[[lean_lib]]\nname = "Dep"\n')
+        with open(os.path.join(dep, "Dep.lean"), "w") as f:
+            f.write(DEP)
+        for d in (dep, proj):
+            shutil.copy(os.path.join(ROOT, "Tests", "Smoke", "lean-toolchain"), d)
+        lakefile = os.path.join(proj, "lakefile.toml")
+        config = ('name = "proj"\nbuildDir = "bld"\ndefaultTargets = ["proj"]\n\n'
+                  '[[require]]\nname = "dep"\npath = "bld/dep"\n\n[[lean_exe]]\nname = "proj"\nroot = "Main"\n')
+        with open(lakefile, "w") as f:
+            f.write(config)
+        with open(os.path.join(proj, "Main.lean"), "w") as f:
+            f.write('import Dep\ndef main : IO Unit := IO.println s!"{(collect 100).size}"\n')
+        env = dict(os.environ, LEANPROF_QUIET="1")
+        subprocess.run(["lake", "build", "proj"], cwd=proj, check=True, stdout=subprocess.DEVNULL, env=env)
+        root_build, dep_build = os.path.join(proj, "bld"), os.path.join(dep, ".lake", "build")
+        records = os.path.join(proj, ".lake", "leanprof", "builds")
+        before = objects(dep_build)
+        root_before = objects(root_build, skip=dep)
+        check("nested build directory: the dependency's normal objects are there to begin with",
+              any(k.endswith(".c.o.export") for k in before), sorted(before))
+
+        def instrumented():
+            return [k for k, v in objects(root_build).items() if b"leanprof_" in v and not k.endswith((".trace", ".hash"))]
+
+        for what, flags, extra in (("--no-deps", ["--no-deps"], ""),
+                                   ("--no-deps, the link fails", ["--no-deps"],
+                                    'moreLinkArgs = ["-lleanprof_no_such_library"]\n'),
+                                   ("every package", [], "")):
+            with open(lakefile, "w") as f:
+                f.write(config + extra)
+            p = subprocess.run([LP, "run", *flags, "proj"], cwd=proj, capture_output=True, text=True, env=env)
+            with open(lakefile, "w") as f:
+                f.write(config)
+            label = f"nested build directory, {what}"
+            if extra:
+                check(f"{label}: run fails", p.returncode != 0, p.stderr[-800:])
+            else:
+                check(f"{label}: run works", p.returncode == 0 and "101" in p.stdout,
+                      f"rc={p.returncode} {p.stdout[-400:]} {p.stderr[-800:]}")
+            after = objects(dep_build)
+            check(f"{label}: the dependency's normal objects and records are there, byte for byte",
+                  after == before, f"missing {sorted(set(before) - set(after))}, "
+                  f"changed {sorted(k for k in after if k in before and after[k] != before[k])}")
+            check(f"{label}: the root's normal objects are back, byte for byte",
+                  objects(root_build, skip=dep) == root_before, sorted(objects(root_build, skip=dep)))
+            check(f"{label}: no instrumented object is left, nothing left set aside",
+                  not instrumented() and not os.path.exists(records), instrumented())
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def cross_filesystem_checks():
     """A prebuilt path dependency on another filesystem than the project (here
     /dev/shm, a tmpfs, and the disk leanprof's checkout is on): its objects are
@@ -359,15 +437,6 @@ def cross_filesystem_checks():
             f.write('import Dep\ndef main : IO Unit := IO.println s!"{(collect 100).size}"\n')
         env = dict(os.environ, LEANPROF_QUIET="1")
         subprocess.run(["lake", "build", "proj"], cwd=proj, check=True, stdout=subprocess.DEVNULL, env=env)
-
-        def objects(build):
-            """Each compiled object (and Lake's record of it) under `build`, with its bytes."""
-            out = {}
-            for d, _, fs in os.walk(build):
-                for f in fs:
-                    if ".c.o" in f:
-                        out[os.path.relpath(os.path.join(d, f), build)] = open(os.path.join(d, f), "rb").read()
-            return out
 
         builds = (os.path.join(proj, ".lake", "build"), os.path.join(dep, ".lake", "build"))
         before = [objects(b) for b in builds]
@@ -417,6 +486,7 @@ exec {real} "$@"
         shutil.rmtree(tmpfs, ignore_errors=True)
 
 
+nested_dep_checks()
 cross_filesystem_checks()
 print("all interrupt checks passed" if failures == 0 else f"{failures} failed")
 sys.exit(1 if failures else 0)

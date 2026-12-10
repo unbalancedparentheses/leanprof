@@ -745,29 +745,53 @@ def memoryRun (a : Args) : IO UInt32 := do
 
 `leanprof elab --no-driver` elaborates with `lean`, which lets a file's `set_option` win
 over the options the profile needs. It asks the driver which `set_option`s the file has.
-The file is read by Lean's own frontend, with its imports and its setup, so that what is
+The file is read by Lean's own parser, with its imports and its setup, so that what is
 parsed is what `lean` parses: a value on the next line, the imports' notation, notation the
-file declares or opens. Every command runs as usual except those that do the file's work
-(`costly`), which are only parsed. Each `set_option` (command, `set_option ... in`, term,
-tactic) is printed as `{"name", "value", "line"}`, then `{"unparsed": N}`: commands that did
-not parse here (syntax a command that did not run would have declared). -/
+file declares or opens. Nothing of the file is elaborated or evaluated but what decides
+how the rest parses, by Lean's own elaborators (`parsingCommand`): every other command,
+an imported custom command among them, is only parsed, so that nothing the file does
+happens twice (here, and in the `lean` that profiles it). Linters do not run. Each
+`set_option` (command, `set_option ... in`, term, tactic) is printed as
+`{"name", "value", "line"}`, then `{"unparsed": N}`: commands that did not parse here
+(syntax a command that is not run here would have declared). -/
 
-/-- The first token of `stx`. -/
-partial def firstAtom : Syntax → Option String
-  | .atom _ v => some v
-  | .node _ _ args => args.findSome? firstAtom
-  | _ => none
+/-- The commands that decide how what follows parses (`parsingCommand`), which
+`--set-options` runs with Lean's own elaborators: the scope commands (`namespace`,
+`section`, `end`, `open`: the notation they bring into scope), and the syntax
+declarations (`syntaxKinds`). `infix` and the like, and `... in`, are macros, expanded as
+`lean` expands them (a macro is a pure function: it has no effect). -/
+def scopeKinds : Array SyntaxNodeKind :=
+  #[``Lean.Parser.Command.namespace, ``Lean.Parser.Command.section, ``Lean.Parser.Command.end,
+    ``Lean.Parser.Command.open]
 
-/-- A command `--set-options` parses but does not run: declarations (and `mutual` blocks),
-`deriving instance`, `initialize`, commands that run code (`run_cmd`, `run_elab`,
-`run_meta`) and every `#` command (`#eval`, `#guard_msgs`, `#exit`...). -/
-def costly (stx : Syntax) : Bool :=
-  let k := stx.getKind
-  k == ``Lean.Parser.Command.declaration || k == ``Lean.Parser.Command.mutual ||
-    k == ``Lean.Parser.Command.deriving || k == ``Lean.Parser.Command.initialize ||
-    match firstAtom stx with
-    | some t => t.startsWith "#" || t == "run_cmd" || t == "run_elab" || t == "run_meta"
-    | none => false
+/-- The syntax declarations: each declares a parser, as a definition of its own
+(`declaration`, which runs within one of them only), and `macro`, `elab`, `notation` its
+rules, which are not run (`macro_rules`, `elab_rules`, an unexpander). -/
+def syntaxKinds : Array SyntaxNodeKind :=
+  #[``Lean.Parser.Command.syntax, ``Lean.Parser.Command.syntaxAbbrev, ``Lean.Parser.Command.syntaxCat,
+    ``Lean.Parser.Command.macro, ``Lean.Parser.Command.elab, ``Lean.Parser.Command.notation]
+
+def parsingCommand (k : SyntaxNodeKind) (within : List SyntaxNodeKind) : Bool :=
+  scopeKinds.contains k || syntaxKinds.contains k ||
+    (k == ``Lean.Parser.Command.declaration && within.head?.any syntaxKinds.contains)
+
+/-- The command elaborators of `env` as `--set-options` runs them: Lean's own for
+`parsingCommand` (`builtins`, the original ones), nothing for every other command and
+for every elaborator not Lean's own. `within`: the commands being run, innermost first.
+Applied again after each scope command, which brings into scope the elaborators
+declared `scoped` in the namespaces it opens. -/
+partial def parseOnly (builtins : KeyedDeclsAttribute.Table Command.CommandElab)
+    (within : IO.Ref (List SyntaxNodeKind)) (env : Environment) : Environment :=
+  Command.commandElabAttribute.ext.modifyState env fun s =>
+    { s with table := s.table.fold (init := {}) fun t k es =>
+        t.insert k (es.map fun e => { e with value := fun stx => do
+          let original := if e.isBuiltin then (builtins.findD k []).find? (·.declName == e.declName) else none
+          let some original := original | return
+          unless parsingCommand k (← within.get) do return
+          within.modify (k :: ·)
+          try original.value stx finally within.modify List.tail
+          if scopeKinds.contains k then
+            modifyEnv (parseOnly builtins within) }) }
 
 /-- The `set_option`s in `stx` (command, term, tactic), as (option, value, position). -/
 partial def setOptionsIn (stx : Syntax) : Array (String × String × String.Pos.Raw) :=
@@ -797,9 +821,8 @@ def setOptionsRun (a : Args) : IO UInt32 := do
   if msgs.hasErrors then
     for m in msgs.toList do IO.eprintln (← m.toString)
     return 3
-  let env := Command.commandElabAttribute.ext.modifyState env fun s =>
-    { s with table := s.table.fold (init := {}) fun t k es =>
-        t.insert k (es.map fun e => { e with value := fun stx => unless costly stx do e.value stx }) }
+  let env := parseOnly (← Command.commandElabAttribute.tableRef.get) (← IO.mkRef []) env
+  Command.lintersRef.set #[]
   let opts' ← Language.Lean.reparseOptions opts
   let mut st : Frontend.State :=
     { commandState := Command.mkState env msgs opts', parserState, cmdPos := parserState.pos }

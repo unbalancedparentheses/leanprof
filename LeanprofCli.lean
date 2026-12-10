@@ -147,7 +147,9 @@ def commands : List (String × String × String) := [
     "with pass/fail per exact metric, and why each regressed declaration or copy site got worse (as\n" ++
     "`compare`). At most N characters (default 60000, under GitHub's comment limit).\n" ++
     "--max-heartbeats N lists every declaration of the head above N thousand heartbeats (maxHeartbeats' unit).\n" ++
-    "Exit 1 if a metric named by --fail-on (default: copies) regressed, or a declaration is above --max-heartbeats."),
+    "Exit 1 if a metric named by --fail-on (default: copies) regressed, or a declaration is above --max-heartbeats;\n" ++
+    "else 2 if the elab reports were measured differently (heartbeats and time, parallel and sequential times, or a\n" ++
+    "profile leaving some files' times out), which `compare` and `html` refuse too: the summary says why."),
   ("explain", "[--report FILE | --elab] [--out FILE] [--top N] [--all] [--json] [--why EXE [-- ARGS...]] | --static [MODULE...] [--deps] [--no-build] [--ir-dir DIR [--src-dir DIR]] [--all] [--report FILE | --no-report] [--out FILE] [--json]",
     "For each copy of a shared value in the last report, say where the second reference comes from,\n" ++
     "read from the compiler's IR (.lake/build/ir/*.c), with source lines and, when the cause is\n" ++
@@ -424,15 +426,26 @@ def workspaceBuilds (deps : Bool := true) : IO (Array PackageBuild) := do
 a build directory skip, in case one contains it (`buildDir = ".lake"`). -/
 def stateDir : IO FilePath := return (← IO.currentDir) / ".lake" / "leanprof"
 
-/-- Whether `p` is `dir` or inside it; never for an empty `dir` (no directory: the
-`skip` of the scans below, by default). -/
+/-- Whether `p` is `dir` or inside it; never for an empty `dir`. -/
 def isUnder (p dir : FilePath) : Bool :=
   !dir.toString.isEmpty && (p == dir || p.toString.startsWith (dir.toString ++ "/"))
 
+/-- What a scan of the build directory `dir` leaves alone: leanprof's files
+(`stateDir`) and the build directory of every other package of `dirs` inside
+it (a path dependency at `bld/dep` of a root building in `bld`). Each package's
+objects are set aside, listed, put back and removed by the scan of its own
+build directory only: the root's scan taking a dependency's would set aside
+the objects `--no-deps` keeps, or delete them on the way back. -/
+def scanSkips (dir : FilePath) (dirs : Array FilePath) : IO (Array FilePath) :=
+  return #[← stateDir] ++ dirs.filter fun d => d != dir && isUnder d dir
+
+/-- Whether `p` is under one of `skip`. -/
+def isSkipped (p : FilePath) (skip : Array FilePath) : Bool := skip.any (isUnder p ·)
+
 /-- Delete compiled C objects (`*.c.o*`) under `dir`, except under `skip`; returns how many. -/
-partial def removeObjects (dir : FilePath) (skip : FilePath := "") : IO Nat := do
+partial def removeObjects (dir : FilePath) (skip : Array FilePath := #[]) : IO Nat := do
   unless ← dir.isDir do return 0
-  if isUnder dir skip then return 0
+  if isSkipped dir skip then return 0
   let mut n := 0
   for e in ← dir.readDir do
     if ← e.path.isDir then
@@ -492,9 +505,9 @@ to the same place under `dst` (`moveFile`), except under `skip`; returns how
 many. `keepExisting`: an object already at its place under `dst` stays, and
 the one under `src` goes (an incomplete stash put back: the one in the build
 directory is the original, the stash's a copy of it not yet removed). -/
-partial def moveObjects (src dst : FilePath) (skip : FilePath := "") (keepExisting := false) : IO Nat := do
+partial def moveObjects (src dst : FilePath) (skip : Array FilePath := #[]) (keepExisting := false) : IO Nat := do
   unless ← src.isDir do return 0
-  if isUnder src skip then return 0
+  if isSkipped src skip then return 0
   let mut n := 0
   for e in ← src.readDir do
     if ← e.path.isDir then
@@ -515,9 +528,9 @@ def writeFileAtomic (path : FilePath) (text : String) : IO Unit := do
 /-- The compiled objects under `dir` (`*.c.o*`, with Lake's trace files), except
 under `skip`, each as `path<TAB>size<TAB>modified`: what tells an object left in
 place from one a build wrote. -/
-partial def objectStamps (dir : FilePath) (skip : FilePath := "") : IO (Array String) := do
+partial def objectStamps (dir : FilePath) (skip : Array FilePath := #[]) : IO (Array String) := do
   unless ← dir.isDir do return #[]
-  if isUnder dir skip then return #[]
+  if isSkipped dir skip then return #[]
   let mut out := #[]
   for e in ← dir.readDir do
     if ← e.path.isDir then out := out ++ (← objectStamps e.path skip)
@@ -546,21 +559,26 @@ build set aside (none if there was none): the instrumented ones go, and with
 after profiling, and before, in case a run was interrupted or used `--keep`.
 Needs no Lake: what to put back where is in `buildsDir`. -/
 def restoreObjects : IO Unit := do
-  let skip ← stateDir
   -- stashes of leanprof 0.1.0, taken from each package's `.lake/build/ir`
   for pkg in ← workspacePackages do
     let stash := legacyStashDir pkg
     if ← stash.isDir then
       let ir := pkg / ".lake" / "build" / "ir"
-      discard <| removeObjects ir
-      discard <| moveObjects stash ir
+      discard <| removeObjects ir #[← stateDir]
+      discard <| moveObjects stash ir #[← stateDir]
       IO.FS.removeDirAll stash
   let builds ← buildsDir
   if ← builds.isDir then
+    -- every package's build directory first: each one's scans leave alone the others inside it
+    let mut recs : Array (FilePath × FilePath) := #[]
     for e in ← builds.readDir do
       let rec_ := e.path / "build-dir"
       if ← rec_.pathExists then
-        let dir : FilePath := (← IO.FS.readFile rec_).trimAscii.toString
+        recs := recs.push (e.path, ⟨(← IO.FS.readFile rec_).trimAscii.toString⟩)
+    let dirs := recs.map (·.2)
+    for e in ← builds.readDir do
+      if let some (_, dir) := recs.find? (·.1 == e.path) then
+        let skip ← scanSkips dir dirs
         let stash := e.path / "objects"
         if ← stash.isDir then
           if ← (e.path / "incomplete").pathExists then
@@ -593,26 +611,35 @@ compiles through the wrapper those it never built, and `restoreObjects`
 removes them. Returns how many objects and packages were set aside. -/
 def stashObjects (builds : Array PackageBuild) (deps : Bool) : IO (Nat × Nat) := do
   restoreObjects
-  let skip ← stateDir
+  let dirs := builds.map (·.dir)
+  let recs ← (Array.range builds.size).mapM fun i => return (← buildsDir) / toString i
+  -- First every package is recorded, and every kept one's objects listed,
+  -- before anything is set aside: setting aside one package must not change
+  -- what another's list says it had (a dependency building inside the root's
+  -- build directory), and an interrupted run leaves every build directory
+  -- known to `restoreObjects`, whose scans of each leave the others alone.
+  for h : i in [0:builds.size] do
+    let b := builds[i]
+    let rec_ := recs[i]!
+    IO.FS.createDirAll rec_
+    writeFileAtomic (rec_ / "build-dir") b.dir.toString
+    unless deps || b.root do
+      writeFileAtomic (rec_ / "kept") ("\n".intercalate (← objectStamps b.dir (← scanSkips b.dir dirs)).toList)
   let mut n := 0
   let mut pkgs := 0
   for h : i in [0:builds.size] do
     let b := builds[i]
-    let rec_ := (← buildsDir) / toString i
-    IO.FS.createDirAll rec_
-    writeFileAtomic (rec_ / "build-dir") b.dir.toString
+    let rec_ := recs[i]!
     if deps || b.root then
       -- the stash marks the package even when empty: what is built in it now
       -- is instrumented and goes afterwards; until every object is in it, it is
       -- `incomplete` (`buildsDir`)
       writeFileAtomic (rec_ / "incomplete") ""
       IO.FS.createDirAll (rec_ / "objects")
-      let moved ← moveObjects b.dir (rec_ / "objects") skip
+      let moved ← moveObjects b.dir (rec_ / "objects") (← scanSkips b.dir dirs)
       IO.FS.removeFile (rec_ / "incomplete")
       n := n + moved
       if moved > 0 then pkgs := pkgs + 1
-    else
-      writeFileAtomic (rec_ / "kept") ("\n".intercalate (← objectStamps b.dir skip).toList)
   return (n, pkgs)
 
 /-- The text every object compiled by leanprof's compiler wrapper carries
@@ -623,14 +650,14 @@ def instrumentedMarker : String := "leanprof: instrumented object"
 carry its marker, or, in a project that does not depend on leanprof (`plain`),
 any reference to leanprof's runtime (objects of leanprof before the marker
 existed). Found with `grep`, which reads gigabytes of objects in seconds. -/
-def instrumentedObjects (dir : FilePath) (plain : Bool) (skip : FilePath := "") : IO (Array FilePath) := do
+def instrumentedObjects (dir : FilePath) (plain : Bool) (skip : Array FilePath := #[]) : IO (Array FilePath) := do
   unless ← dir.isDir do return #[]
   let pats := #["-e", instrumentedMarker] ++ (if plain then #["-e", "leanprof_"] else #[])
   let args := #["-rlF", "--include=*.c.o", "--include=*.c.o.export", "--include=*.c.o.noexport"] ++ pats ++ #[dir.toString]
   let out ← IO.Process.output { cmd := "grep", args, stdin := .null }
   -- 1: nothing found
   if out.exitCode > 1 then throw <| IO.userError s!"grep failed on {dir}: {out.stderr}"
-  return (out.stdout.splitOn "\n").toArray.filter (!·.isEmpty) |>.map (⟨·⟩) |>.filter (!isUnder · skip)
+  return (out.stdout.splitOn "\n").toArray.filter (!·.isEmpty) |>.map (⟨·⟩) |>.filter (!isSkipped · skip)
 
 /-- `p` relative to the current directory when inside it (`.` for itself). -/
 def shownPath (p : FilePath) : IO String := do
@@ -646,10 +673,9 @@ cache), with Lake's records of them, so that the next `lake build` compiles
 normal ones. Returns (build directory, objects removed) for each package that
 had some. -/
 def removeInstrumentedObjects (builds : Array PackageBuild) (plain : Bool) : IO (Array (FilePath × Nat)) := do
-  let skip ← stateDir
   let mut out := #[]
   for b in builds do
-    let objs ← instrumentedObjects b.dir plain skip
+    let objs ← instrumentedObjects b.dir plain (← scanSkips b.dir (builds.map (·.dir)))
     if objs.isEmpty then continue
     for o in objs do
       for f in [o, o.addExtension "trace", o.addExtension "hash"] do
@@ -942,13 +968,12 @@ of keeping instrumented objects that would carry the runtime into every
 later build. The next `leanprof run` (or `leanprof doctor`) restores the
 normal objects without compiling. -/
 partial def dropBuildRecords (builds : Array PackageBuild) (deps : Bool) (exe : String) : IO Nat := do
-  let skip ← stateDir
-  let rec go (dir : FilePath) : IO Nat := do
+  let rec go (dir : FilePath) (skip : Array FilePath) : IO Nat := do
     unless ← dir.isDir do return 0
-    if isUnder dir skip then return 0
+    if isSkipped dir skip then return 0
     let mut n := 0
     for e in ← dir.readDir do
-      if ← e.path.isDir then n := n + (← go e.path)
+      if ← e.path.isDir then n := n + (← go e.path skip)
       else if (e.fileName.splitOn ".c.o").length > 1 &&
           (e.fileName.endsWith ".trace" || e.fileName.endsWith ".hash") then
         IO.FS.removeFile e.path
@@ -956,7 +981,9 @@ partial def dropBuildRecords (builds : Array PackageBuild) (deps : Bool) (exe : 
     return n
   let mut n := 0
   for b in builds do
-    if deps || b.root then n := n + (← go b.dir)
+    -- a dependency's records under the root's build directory are its own:
+    -- with `--no-deps`, Lake must find them and keep its objects
+    if deps || b.root then n := n + (← go b.dir (← scanSkips b.dir (builds.map (·.dir))))
   for f in (← exeFiles exe).drop 1 do
     if (f.extension == some "trace" || f.extension == some "hash") && (← f.pathExists) then
       IO.FS.removeFile f
@@ -2617,6 +2644,7 @@ structure MdReport where
   calls : Std.HashMap String Float := {}    -- scope name ↦ calls
   time : Std.HashMap String Float := {}     -- scope name ↦ total ns
   compile : Std.HashMap String Float := {}  -- declaration ↦ heartbeats (or ns)
+  /-- a run's wall time, in nanoseconds -/
   wall : Float := 0
 
 /-- A row's function; code without a symbol is reported by address, which
@@ -2629,8 +2657,8 @@ def loadMdReport (path : String) : IO MdReport := do
   let j ← Leanprof.Contract.readReport path
   let isElab := (j.getObjVal? "elab" >>= Json.getBool?).toOption.getD false
   let add (m : Std.HashMap String Float) (k : String) (v : Float) := m.insert k (m.getD k 0 + v)
-  -- an elab report's total is in its `unit`, a run's wall time in nanoseconds
-  let wall := if isElab then num j "total" else num j "wall_ns"
+  -- a run's wall time, in nanoseconds (an elab report's costs are in its `unit`: `compile`)
+  let wall := if isElab then 0 else num j "wall_ns"
   let mut r : MdReport := { isElab, heartbeats := str j "unit" == "heartbeats", wall }
   for s in getArr j "scopes" do
     if isElab then
@@ -2739,18 +2767,30 @@ def whyMd (e : Leanprof.Regress.Explanation) (rowsEach : Nat := 5) : String := I
   return "\n".intercalate l.toList
 
 /-- A Markdown summary of two pairs of reports (a run's and an elab's), for a
-pull-request comment. Exits 1 when a metric named by `--fail-on` regressed. -/
+pull-request comment. Exits 1 when a metric named by `--fail-on` regressed, else 2
+when the elab reports cannot be compared (`Leanprof.Regress.elabIncomparable`, as
+`compare` and `html`: the comment says why). -/
 def reportMd (argv : List String) : IO UInt32 := do
   let o ← IO.ofExcept (parseReportMd {} argv)
   unless o.files.size == 2 || o.files.size == 4 do throw <| IO.userError (usageFor "report-md")
   let mut run : Option (MdReport × MdReport) := none
   let mut elabPair : Option (MdReport × MdReport) := none
+  -- the elab reports themselves, for the comparability check and the explanations
+  let mut elabJson : Option (Json × Json) := none
   for i in [0:o.files.size / 2] do
     let b ← loadMdReport o.files[2 * i]!
     let n ← loadMdReport o.files[2 * i + 1]!
     if b.isElab != n.isElab then
       throw <| IO.userError s!"{o.files[2 * i]!} and {o.files[2 * i + 1]!}: one is an elab report and the other is not"
-    if b.isElab then elabPair := some (b, n) else run := some (b, n)
+    if b.isElab then
+      elabPair := some (b, n)
+      elabJson := some (← Leanprof.Contract.readReport o.files[2 * i]!, ← Leanprof.Contract.readReport o.files[2 * i + 1]!)
+    else run := some (b, n)
+  -- two elab reports measured differently (heartbeats and time, times made in parallel and
+  -- one declaration at a time, or a profile leaving some files' times out) are not put side
+  -- by side, as `compare` and `html` refuse them (`Leanprof.Regress.elabIncomparable`): the
+  -- comment says why, and the exit code is 2
+  let notCompared : Option String := elabJson.bind fun (bj, nj) => Leanprof.Regress.elabIncomparable bj nj
   let mut metrics : Array MdMetric := #[]
   let mut timeRow : Option (MdReport × MdReport) := none
   if let some (b, n) := run then
@@ -2774,12 +2814,13 @@ def reportMd (argv : List String) : IO UInt32 := do
       bad := d.filter (fun (k, _, _) => b.calls.contains k && n.calls.contains k),
       rule := "any change in a scope present in both" }
     timeRow := some (b, n)
-  if let some (b, n) := elabPair then
+  if let (some (b, n), none) := (elabPair, notCompared) then
     -- editing one declaration moves its neighbours by a few heartbeats: list
     -- only changes above the regression threshold, and new or removed ones
     let d := (mdDiffs b.compile n.compile).filter fun (k, x, y) =>
       !b.compile.contains k || !n.compile.contains k || (y - x).abs > max (x * 0.01) 1000
-    if b.heartbeats && n.heartbeats then
+    -- measured alike (`notCompared` is none): both in heartbeats, or both in time
+    if b.heartbeats then
       metrics := metrics.push {
         id := "heartbeats", label := "compile heartbeats", isExact := true,
         base := mapSum b.compile, new := mapSum n.compile, fmt := fmtHeartbeats, rows := d,
@@ -2794,17 +2835,14 @@ def reportMd (argv : List String) : IO UInt32 := do
   -- the heartbeat budget: every declaration of the head above it fails, new or not
   let mut budget : Option (Nat × Array Json × Array Json) := none
   if let some n := o.maxHeartbeats then
-    let some (b, h) := elabPair
+    let (some (b, h), some (bj, nj)) := (elabPair, elabJson)
       | throw <| IO.userError "--max-heartbeats needs two elab reports (BASE_ELAB.json NEW_ELAB.json)"
     unless b.heartbeats && h.heartbeats do
       throw <| IO.userError "--max-heartbeats needs elab reports in heartbeats (`leanprof elab --heartbeats`)"
-    let i := if run.isSome then 2 else 0
-    let bj ← Leanprof.Contract.readReport o.files[i]!
-    let nj ← Leanprof.Contract.readReport o.files[i + 1]!
     budget := some (n, Leanprof.ElabWhy.overBudget bj n, Leanprof.ElabWhy.overBudget nj n)
   let overBudget := match budget with | some (_, _, h) => !h.isEmpty | none => false
   let mut out : Array String := #[]
-  out := out.push s!"### {o.title}: {if failed.isEmpty && !overBudget then "✅ no regressions" else if failed.isEmpty then "❌ over the heartbeat budget" else "❌ regression"}"
+  out := out.push s!"### {o.title}: {if !failed.isEmpty then "❌ regression" else if overBudget then "❌ over the heartbeat budget" else if notCompared.isSome then "⚠️ compile costs not compared" else "✅ no regressions"}"
   out := out.push ""
   out := out.push "| metric | base | head | change | check |"
   out := out.push "|---|---:|---:|---:|---|"
@@ -2815,6 +2853,8 @@ def reportMd (argv : List String) : IO UInt32 := do
       else if o.failOn.contains m.id then "❌ fail"
       else "⚠️ worse (not enforced)"
     out := out.push s!"| {m.label} | {m.fmt m.base} | {m.fmt m.new} | {fmtChange m.fmt m.base m.new} | {check} |"
+  if let some why := notCompared then
+    out := out.push s!"| compile cost | | | | ⚠️ not compared: {mdProse why} |"
   if let some (b, n) := timeRow then
     out := out.push s!"| time (wall, noisy) | {fmtMs b.wall} | {fmtMs n.wall} | {fmtChange fmtMs b.wall n.wall} | noisy, not checked |"
   if let some (n, bo, ho) := budget then
@@ -2876,10 +2916,7 @@ def reportMd (argv : List String) : IO UInt32 := do
   -- why: what changed inside each regressed declaration and copy site
   let mut why : Array String := #[]
   if let some m := metrics.find? (·.id == "heartbeats") then
-    if !m.bad.isEmpty then
-      let i := if run.isSome then 2 else 0
-      let bj ← Leanprof.Contract.readReport o.files[i]!
-      let nj ← Leanprof.Contract.readReport o.files[i + 1]!
+    if let (false, some (bj, nj)) := (m.bad.isEmpty, elabJson) then
       for e in explainElab bj nj ((m.bad.toList.take o.top).toArray.map (·.1)) do
         why := why.push (whyMd e)
   if let some m := metrics.find? (·.id == "copies") then
@@ -2919,7 +2956,7 @@ def reportMd (argv : List String) : IO UInt32 := do
   let whyLines := shown.toList.flatMap fun w => ["", w]
   let final := out.toList.take introEnd ++ whyLines ++ out.toList.drop introEnd
   IO.println ("\n".intercalate final)
-  return if failed.isEmpty && !overBudget then 0 else 1
+  return if !failed.isEmpty || overBudget then 1 else if notCompared.isSome then 2 else 0
 
 /-! ## doctor -/
 
