@@ -495,8 +495,11 @@ structure Acc where
   /-- An `Elab.async` trace: Lean elaborated some of the file on worker threads (not merged). -/
   asyncTraced : Bool := false
   /-- The options of `forcedOptions` the file changed, as (option, line): from the driver
-  (`leanprof-overridden`) or the source (`sourceOverrides`) (not merged). -/
+  (`leanprof-overridden`) or its `set_option`s as Lean parses them (`fileOverrides`) (not merged). -/
   overridden : Array (String × Nat) := #[]
+  /-- Why the file's `set_option`s could not be checked against `forcedOptions` (elaborated
+  with `lean`, `fileOverrides`), or empty: its counts and times may not be the profile's. -/
+  optionsUnchecked : String := ""
 
 /-- `s` without whitespace. -/
 def squash (s : String) : String := String.ofList (s.toList.filter fun c => !c.isWhitespace)
@@ -869,8 +872,13 @@ structure LeanEnv where
   sysroot : FilePath := ""
   path : String := ""
   srcPath : String := ""
-  /-- `leanprof-elab-driver`, when it can elaborate for this Lean (`findDriver`). -/
+  /-- `leanprof-elab-driver`, when it elaborates for this Lean (`findDriver`; not with `--no-driver`). -/
   driver : String := ""
+  /-- `leanprof-elab-driver` for this Lean, with `--no-driver` too: what reads a file's
+  `set_option`s with Lean's parser when `lean` elaborates it (`fileOverrides`); or empty,
+  and `noReader` says why. -/
+  reader : String := ""
+  noReader : String := ""
 
 def leanEnv : IO LeanEnv := do
   let out ← IO.Process.output { cmd := "lake", args := #["env", "env"] }
@@ -1142,23 +1150,38 @@ def overridesForced (name value : String) : Bool :=
   (name == "diagnostics" && value == "false") || (name == "diagnostics.threshold" && value != "0") ||
     (name == "Elab.async" && value == "true")
 
-/-- The `set_option`s of `forcedOptions o` in a file's code that change them, as (option,
-line): `lean` lets a file's `set_option` win over `-D` and the setup's options. Only what the
-source spells out (`codeOnly`: not in comments); a `set_option` a macro writes is not seen.
-The driver keeps the options whatever the file sets, and reports a change made otherwise
+/-- The `set_option`s of `forcedOptions o` in `file` that change them, as (option, line):
+`lean` lets a file's `set_option` win over `-D` and the setup's options. Read with Lean's
+own parser, by the driver (`--set-options`: the file's imports and setup loaded, its commands
+parsed as `lean` parses them; a value on another line, notation). An error says why they
+could not all be read: no driver for this Lean, or a command that did not parse without
+elaborating the file. A `set_option` a macro writes is not seen. When the driver elaborates,
+it keeps the options whatever the file sets, and reports a change made otherwise
 (`leanprof-overridden`). -/
-def sourceOverrides (o : Opts) (src : Array String) : Array (String × Nat) := Id.run do
+def fileOverrides (le : LeanEnv) (o : Opts) (file : String) (setupArgs : Array String) :
+    IO (Except String (Array (String × Nat))) := do
   let forced := forcedOptions o
-  if forced.isEmpty then return #[]
-  let mut out := #[]
-  for (l, i) in (codeOnly src).toList.zipIdx do
-    let parts := (l.splitOn "set_option").drop 1
-    for part in parts do
-      match (part.splitOn " ").filter (!·.isEmpty) with
-      | name :: value :: _ =>
-        if forced.contains name && overridesForced name value then out := out.push (name, i + 1)
-      | _ => pure ()
-  return out
+  if forced.isEmpty then return .ok #[]
+  if le.reader.isEmpty then
+    return .error s!"there is no leanprof-elab-driver for this Lean to read them with Lean's parser ({le.noReader})"
+  let out ← IO.Process.output {
+    cmd := le.reader, args := #["--set-options"] ++ setupArgs ++ #[file], stdin := .null,
+    env := #[("LEAN_PATH", some le.path), ("LEAN_SYSROOT", some le.sysroot.toString)] }
+  if out.exitCode != 0 then
+    let err := String.ofList ((out.stderr.trimAscii.toString).toList.take 300)
+    return .error s!"leanprof-elab-driver --set-options failed (exit code {out.exitCode}): {err}"
+  let mut over := #[]
+  let mut unparsed : Option Nat := none
+  for line in out.stdout.splitOn "\n" do
+    let some j := (Json.parse line).toOption | continue
+    if let some n := (j.getObjValAs? Nat "unparsed").toOption then unparsed := some n
+    let name := str j "name"
+    if forced.contains name && overridesForced name (str j "value") then
+      over := over.push (name, ((j.getObjValAs? Nat "line").toOption.getD 0))
+  match unparsed with
+  | none => return .error "leanprof-elab-driver --set-options did not finish"
+  | some 0 => return .ok over
+  | some n => return .error s!"{n} of its commands did not parse without elaborating the file"
 
 /-- Why a file's options were not the profile's: `over` (option, line) as the driver
 (`exact`) or the source (`sourceOverrides`) reported them. -/
@@ -1234,13 +1257,17 @@ partial def elaborateFile (le : LeanEnv) (o : Opts) (file module : String) : IO 
   let a := { a with files := a.files.modify 0 fun (k, f) => (k, { f with wallNs := t1 - t0 }), src := #[], srcSq := #[] }
   -- the options the profile needs, changed by the file: as the driver saw it (it keeps them
   -- against `set_option`), else as the source spells it out
-  let over ← if exact then overridden.get else pure (sourceOverrides o src)
-  let a := { a with overridden := over }
+  let (over, unchecked) ← if exact then pure (← overridden.get, "") else
+    match ← fileOverrides le o file setupArgs with
+    | .ok over => pure (over, "")
+    | .error e => pure (#[], s!"its `set_option`s could not be checked ({e})")
+  let a := { a with overridden := over, optionsUnchecked := unchecked }
   -- `--counts`, and the file turned Lean's counters off for some commands: profiled again
   -- without them, and said so (issue #4)
   let diagOver := over.filter (·.1.startsWith "diagnostics")
-  if o.defs && o.diagnostics && !diagOver.isEmpty then
-    let why := overrideWhy exact diagOver ++ ": its counts would be incomplete, so it was profiled again without them"
+  if o.defs && o.diagnostics && (!diagOver.isEmpty || !unchecked.isEmpty) then
+    let why := (if unchecked.isEmpty then overrideWhy exact diagOver else unchecked) ++
+      s!": its counts {if unchecked.isEmpty then "would be" else "may be"} incomplete, so it was profiled again without them"
     IO.eprintln s!"leanprof: {file}: {why}, so no exact counts for it"
     let b ← elaborateFile le { o with diagnostics := false } file module
     return { b with files := b.files.modify 0 fun (k, f) => (k, { f with countsMissing := why }) }
@@ -1278,13 +1305,22 @@ def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Acc := do
   let a ← elaborateFile le o file module
   if !o.sequential then return a
   let asyncOver := a.overridden.filter (·.1 == "Elab.async")
-  if asyncOver.isEmpty && !a.asyncTraced then return a
-  let why := (if asyncOver.isEmpty then "Lean elaborated declarations of it in parallel (`Elab.async` traces)"
-    else overrideWhy a.exact asyncOver) ++
-    ": their times include waiting for a worker thread, so no declaration's time is reported"
+  if asyncOver.isEmpty && !a.asyncTraced && a.optionsUnchecked.isEmpty then return a
+  let why := if !asyncOver.isEmpty then overrideWhy a.exact asyncOver ++
+      ": their times include waiting for a worker thread, so no declaration's time is reported"
+    else if a.asyncTraced then "Lean elaborated declarations of it in parallel (`Elab.async` traces)" ++
+      ": their times include waiting for a worker thread, so no declaration's time is reported"
+    else a.optionsUnchecked ++
+      ": `Elab.async` may have been turned back on, so no declaration's time is reported"
   IO.eprintln s!"leanprof: {file}: {why}"
-  return { a with files := a.files.modify 0 (fun (k, f) => (k, { f with timesMissing := why })),
-                  lines := {}, tactics := {}, ranges := {}, tacticRanges := {} }
+  -- every time measured in the file includes the waits: none of them is kept, not the
+  -- declarations' nor the file's, the operation kinds', the repeated operations' or the
+  -- constants' (the counts, which are exact, are)
+  let untimed (f : FileCost) : FileCost :=
+    { f with timesMissing := why, total := 0, elaboration := 0, kernel := 0, compile := 0, lint := 0 }
+  return { a with files := a.files.modify 0 (fun (k, f) => (k, untimed f)),
+                  lines := {}, tactics := {}, ranges := {}, tacticRanges := {}, byClass := {}, ops := {}, grand := 0,
+                  consts := a.consts.fold (fun m k c => m.insert k { c with cost := 0 }) {} }
 
 /-- Profile `files` with `jobs` Lean processes at a time; results in the order of `files`. -/
 def profileAll (le : LeanEnv) (o : Opts) (files : Array (String × String)) (jobs : Nat) : IO (Array Acc) := do
@@ -1669,11 +1705,13 @@ def main (argv : List String) : IO UInt32 := do
   let tBuilt ← IO.monoNanosNow
   let le ← if o.sinceLast then cachedLeanEnv else leanEnv
   -- exact source ranges need leanprof's own frontend, built with the project's Lean
-  let le ← if !o.driver then pure le else match ← findDriver le.lean le.sysroot with
-    | .ok d => pure { le with driver := d }
+  -- with `--no-driver` too: it reads the `set_option`s of the files `lean` elaborates
+  let le ← match ← findDriver le.lean le.sysroot with
+    | .ok d => pure { le with driver := if o.driver then d else "", reader := d }
     | .error why => do
-      IO.eprintln s!"leanprof: elaborating with `lean` ({why}): tactics are placed by their text, terms are not timed{if o.compact then "; --compact needs the driver, so this is a full profile" else ""}"
-      pure le
+      if o.driver then
+        IO.eprintln s!"leanprof: elaborating with `lean` ({why}): tactics are placed by their text, terms are not timed{if o.compact then "; --compact needs the driver, so this is a full profile" else ""}"
+      pure { le with noReader := why }
   let o := if le.driver.isEmpty then { o with compact := false } else if o.compact then { o with defs := false } else o
   -- `--counts` this mode does not record: said in the text and the report, never dropped silently
   let countsOff : String :=
@@ -1766,6 +1804,9 @@ def main (argv : List String) : IO UInt32 := do
   if acc.files.size > 1 then
     IO.println s!"\n  slowest files (elab / kernel / compiler / lint; wall time includes loading imports)"
     for (f, c) in fileRows.toList.take o.top do
+      if !c.timesMissing.isEmpty then
+        IO.println s!"  {pad "-" 12} {pad "-" 11}/ {pad "-" 10}/ {pad "-" 10}/ {pad "-" 10} {pad s!"{fmt2 (c.wallNs.toFloat / 1e9)} s" 8} {f} (times left out, below)"
+        continue
       IO.println s!"  {pad (fmtAmt c.total) 12} {pad (fmtAmt c.elaboration) 11}/ {pad (fmtAmt c.kernel) 10}/ {pad (fmtAmt c.compile) 10}/ {pad (fmtAmt c.lint) 10} {pad s!"{fmt2 (c.wallNs.toFloat / 1e9)} s" 8} {f}"
   let failed := acc.files.filter (·.2.errors > 0)
   -- costliest lines; kernel and compiler work can sit on a line of its own: name it after

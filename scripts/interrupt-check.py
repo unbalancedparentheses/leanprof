@@ -22,8 +22,16 @@ instrumented object in that dependency: when Lake first downloads it during
 the run (a fresh clone, no manifest; with and without `--no-deps`), with
 `--no-deps` when it was never built, and with Lake's artifact cache on;
 `leanprof doctor` removes instrumented objects that no run set aside, from
-the dependency's build too. Once with Lake's default build directories, once
-with each package's `buildDir` configured.
+the dependency's build too; and a fresh clone with `--no-deps` whose link
+fails. Once with Lake's default build directories, once with each package's
+`buildDir` configured, and once with the root's `leanLibDir` and `binDir`
+deeper than its `buildDir` (`artifacts/lib`, `artifacts/bin`: only Lake
+knows where the `buildDir` is).
+
+And a prebuilt path dependency on another filesystem than the project
+(/dev/shm): its objects are set aside by copying (a rename fails, EXDEV) and
+come back byte for byte; when setting them aside fails partway, no normal
+object of any package is removed.
 
 "Normal" is checked by running the program with LEANPROF_JSON set: an
 instrumented build writes a report, a normal one does not.
@@ -162,11 +170,14 @@ def dep_copies(report):
     return sum(r.get("shared", 0) for r in rows if "collect" in r.get("function", ""))
 
 
-def dep_checks(base, root_build, dep_build):
+def dep_checks(base, root_build, dep_build, root_bin="bin", root_lib=None):
     """The checks on a project `proj` with a git dependency `dep`, whose
-    packages build in `root_build` and `dep_build` (their `buildDir`)."""
-    label = "" if (root_build, dep_build) == (".lake/build", ".lake/build") else \
-        f"buildDir {root_build} and {dep_build}: "
+    packages build in `root_build` and `dep_build` (their `buildDir`); the
+    root's executables in `root_bin` under its build, its Lean libraries in
+    `root_lib` (Lake's default when None)."""
+    label = "" if (root_build, dep_build, root_bin, root_lib) == (".lake/build", ".lake/build", "bin", None) else \
+        f"buildDir {root_build} and {dep_build}" + (f", binDir {root_bin}" if root_bin != "bin" else "") + \
+        (f", leanLibDir {root_lib}" if root_lib else "") + ": "
     dep = os.path.join(base, "dep")
     os.makedirs(dep)
     with open(os.path.join(dep, "lakefile.toml"), "w") as f:
@@ -182,7 +193,8 @@ def dep_checks(base, root_build, dep_build):
     os.makedirs(proj)
     shutil.copy(os.path.join(ROOT, "Tests", "Smoke", "lean-toolchain"), proj)
     with open(os.path.join(proj, "lakefile.toml"), "w") as f:
-        f.write(f'name = "proj"\nbuildDir = "{root_build}"\ndefaultTargets = ["proj"]\n\n'
+        f.write(f'name = "proj"\nbuildDir = "{root_build}"\nbinDir = "{root_bin}"\n'
+                + (f'leanLibDir = "{root_lib}"\n' if root_lib else "") + 'defaultTargets = ["proj"]\n\n'
                 f'[[require]]\nname = "dep"\ngit = "{dep}"\nrev = "main"\n\n'
                 '[[lean_exe]]\nname = "proj"\nroot = "Main"\n')
     with open(os.path.join(proj, "Main.lean"), "w") as f:
@@ -211,7 +223,7 @@ def dep_checks(base, root_build, dep_build):
         report = os.path.join(proj, "plain.json")
         if os.path.exists(report):
             os.remove(report)
-        subprocess.run([os.path.join(builds[0], "bin", "proj")], cwd=proj, check=True,
+        subprocess.run([os.path.join(builds[0], root_bin, "proj")], cwd=proj, check=True,
                        env=dict(env, LEANPROF_JSON=report, LEANPROF_QUIET="1"), stdout=subprocess.DEVNULL)
         return not os.path.exists(report)
 
@@ -238,6 +250,23 @@ def dep_checks(base, root_build, dep_build):
         check(f"{what}: no instrumented object is left",
               not left and not os.path.exists(os.path.join(proj, ".lake", "leanprof", "builds")), left)
         check(f"{what}: a plain lake build afterwards is normal", plain_build_normal(env))
+
+    # a fresh clone with --no-deps whose link fails: the dependency Lake downloaded and
+    # compiled through the wrapper during the failed build is cleaned up all the same
+    lakefile = os.path.join(proj, "lakefile.toml")
+    config = open(lakefile).read()
+    with open(lakefile, "w") as f:
+        f.write(config + 'moreLinkArgs = ["-lleanprof_no_such_library"]\n')
+    fresh()
+    p = subprocess.run([LP, "run", "--no-deps", "proj"], cwd=proj, capture_output=True, text=True, env=env)
+    left = instrumented_left()
+    with open(lakefile, "w") as f:
+        f.write(config)
+    what = label + "a fresh clone (no manifest), --no-deps, the link fails"
+    check(f"{what}: run fails", p.returncode != 0, p.stderr[-800:])
+    check(f"{what}: no instrumented object is left",
+          not left and not os.path.exists(os.path.join(proj, ".lake", "leanprof", "builds")), left)
+    check(f"{what}: a plain lake build afterwards is normal", plain_build_normal(env))
 
     # --no-deps, with a dependency that was never built: Lake compiles it through the wrapper
     unbuilt()
@@ -285,11 +314,109 @@ def dep_checks(base, root_build, dep_build):
           "no instrumented build left in the builds of 2 packages" in d.stdout, d.stdout[-1500:])
 
 
-for root_build, dep_build in ((".lake/build", ".lake/build"), ("bld", "out")):
+# Lake's default directories; each package's buildDir configured; and the root's
+# Lean libraries and executables in directories of their own under its buildDir,
+# deeper than it (`artifacts/lib`, `artifacts/bin`): only Lake knows the buildDir
+for config in ((".lake/build", ".lake/build"), ("bld", "out"), ("bld", "out", "artifacts/bin", "artifacts/lib")):
     base = tempfile.mkdtemp(prefix="leanprof-freshdep-")
     try:
-        dep_checks(base, root_build, dep_build)
+        dep_checks(base, *config)
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+def cross_filesystem_checks():
+    """A prebuilt path dependency on another filesystem than the project (here
+    /dev/shm, a tmpfs, and the disk leanprof's checkout is on): its objects are
+    set aside in the project, which a rename cannot do (EXDEV). `leanprof run`
+    copies them instead, and puts them back byte for byte. And when setting
+    them aside fails partway (`cp` refuses the second object), what was set
+    aside goes back and no normal object of any package is removed."""
+    shm = "/dev/shm"
+    if not os.path.isdir(shm):
+        print(f"skip cross-filesystem checks: no {shm}")
+        return
+    disk = tempfile.mkdtemp(prefix="leanprof-xfs-", dir=os.path.join(ROOT, ".lake"))
+    tmpfs = tempfile.mkdtemp(prefix="leanprof-xfs-", dir=shm)
+    try:
+        if os.stat(disk).st_dev == os.stat(tmpfs).st_dev:
+            print(f"skip cross-filesystem checks: {shm} and {disk} are on the same filesystem")
+            return
+        dep = os.path.join(tmpfs, "dep")
+        os.makedirs(dep)
+        with open(os.path.join(dep, "lakefile.toml"), "w") as f:
+            f.write('name = "dep"\n\n[[lean_lib]]\nname = "Dep"\n')
+        with open(os.path.join(dep, "Dep.lean"), "w") as f:
+            f.write(DEP)
+        proj = os.path.join(disk, "proj")
+        os.makedirs(proj)
+        for d in (dep, proj):
+            shutil.copy(os.path.join(ROOT, "Tests", "Smoke", "lean-toolchain"), d)
+        with open(os.path.join(proj, "lakefile.toml"), "w") as f:
+            f.write(f'name = "proj"\ndefaultTargets = ["proj"]\n\n[[require]]\nname = "dep"\npath = "{dep}"\n\n'
+                    '[[lean_exe]]\nname = "proj"\nroot = "Main"\n')
+        with open(os.path.join(proj, "Main.lean"), "w") as f:
+            f.write('import Dep\ndef main : IO Unit := IO.println s!"{(collect 100).size}"\n')
+        env = dict(os.environ, LEANPROF_QUIET="1")
+        subprocess.run(["lake", "build", "proj"], cwd=proj, check=True, stdout=subprocess.DEVNULL, env=env)
+
+        def objects(build):
+            """Each compiled object (and Lake's record of it) under `build`, with its bytes."""
+            out = {}
+            for d, _, fs in os.walk(build):
+                for f in fs:
+                    if ".c.o" in f:
+                        out[os.path.relpath(os.path.join(d, f), build)] = open(os.path.join(d, f), "rb").read()
+            return out
+
+        builds = (os.path.join(proj, ".lake", "build"), os.path.join(dep, ".lake", "build"))
+        before = [objects(b) for b in builds]
+        records = os.path.join(proj, ".lake", "leanprof", "builds")
+        check("another filesystem: the dependency's normal objects are there to begin with",
+              any(k.endswith(".c.o.export") for k in before[1]), sorted(before[1]))
+
+        def instrumented():
+            return [k for b in builds for k, v in objects(b).items() if b"leanprof_" in v]
+
+        p = subprocess.run([LP, "run", "proj"], cwd=proj, capture_output=True, text=True, env=env)
+        check("another filesystem: run works", p.returncode == 0 and "101" in p.stdout, p.stderr[-800:])
+        check("another filesystem: the dependency's normal objects are back, byte for byte",
+              objects(builds[1]) == before[1], sorted(objects(builds[1])))
+        check("another filesystem: no instrumented object is left, nothing left set aside",
+              not instrumented() and not os.path.exists(records), instrumented())
+
+        # `cp` refuses the second object of the dependency it is asked to copy
+        fake = os.path.join(disk, "fake-cp")
+        os.makedirs(fake)
+        real = shutil.which("cp")
+        with open(os.path.join(fake, "cp"), "w") as f:
+            f.write(f'''#!/bin/sh
+src=""; prev=""
+for a in "$@"; do src="$prev"; prev="$a"; done
+case "$src" in
+  {tmpfs}/*)
+    n=$(cat {fake}/count 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {fake}/count
+    if [ $n -ge 2 ]; then echo "cp: refusing $src" >&2; exit 1; fi;;
+esac
+exec {real} "$@"
+''')
+        os.chmod(os.path.join(fake, "cp"), 0o755)
+        before = [objects(b) for b in builds]
+        p = subprocess.run([LP, "run", "proj"], cwd=proj, capture_output=True, text=True,
+                           env=dict(env, PATH=fake + os.pathsep + os.environ["PATH"]))
+        copies = int(open(os.path.join(fake, "count")).read()) if os.path.exists(os.path.join(fake, "count")) else 0
+        check("another filesystem, setting aside fails partway: run fails, after one object was set aside",
+              p.returncode != 0 and copies == 2, f"rc={p.returncode} copies={copies} {p.stderr[-800:]}")
+        check("another filesystem, setting aside fails partway: every normal object of the dependency is there",
+              objects(builds[1]) == before[1], sorted(objects(builds[1])))
+        check("another filesystem, setting aside fails partway: every normal object of the project is there",
+              objects(builds[0]) == before[0], sorted(objects(builds[0])))
+        check("another filesystem, setting aside fails partway: nothing left set aside", not os.path.exists(records))
+    finally:
+        shutil.rmtree(disk, ignore_errors=True)
+        shutil.rmtree(tmpfs, ignore_errors=True)
+
+
+cross_filesystem_checks()
 print("all interrupt checks passed" if failures == 0 else f"{failures} failed")
 sys.exit(1 if failures else 0)

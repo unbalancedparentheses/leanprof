@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import Leanprof.Core
 import Leanprof.Contract
+import Leanprof.Regress
 import LeanprofHtml.Assets
 
 /-!
@@ -324,6 +325,16 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
       | .ok j => IO.ofExcept (Leanprof.Contract.upgradeReport j |>.mapError (s!"{f}: " ++ ·))
       | .error e => throw <| IO.userError s!"{f}: not JSON ({e})"
     loaded := loaded.push (f, kindOf j, j)
+  -- two compile-time reports measured differently are not compared, as `leanprof compare`
+  -- refuses them (`Leanprof.Regress.elabIncomparable`): the page shows each, and why
+  let elabs := loaded.filter (kindClass ·.2.1 == kindClass "elab")
+  let incomparable : Array Json := match elabs[0]?, elabs[1]? with
+    | some (_, _, b), some (_, _, n) => match Leanprof.Regress.elabIncomparable b n with
+      | some why => #[Json.mkObj [("kind", Json.str "elab"), ("reason", Json.str why)]]
+      | none => #[]
+    | _, _ => #[]
+  for i in incomparable do
+    IO.eprintln s!"leanprof html: the compile-time reports are not compared: {i.getObjValD "reason" |>.getStr? |>.toOption |>.getD ""}"
   let mut reports : Array Json := #[]
   let mut positions : Array String := #[]
   for i in [0:loaded.size] do
@@ -396,7 +407,7 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
   let project := ((← IO.currentDir).fileName).getD "project"
   let data := Json.mkObj [("project", Json.str project), ("title", Json.str (o.title.getD s!"leanprof · {project}")),
     ("threshold", toJson o.threshold), ("min_ms", toJson o.minMs),
-    ("reports", Json.arr reports), ("sources", ← sources positions o.context)]
+    ("reports", Json.arr reports), ("incomparable", Json.arr incomparable), ("sources", ← sources positions o.context)]
   let page := LeanprofHtml.page (o.title.getD s!"leanprof: {project}") data.compress
   if let some d := (o.out : FilePath).parent then
     if !d.toString.isEmpty then IO.FS.createDirAll d

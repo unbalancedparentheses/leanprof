@@ -184,10 +184,15 @@ some nested inductive types; with `lean` instead of the driver, so does
 
 A file cannot turn the counters off: the driver keeps `diagnostics` on and
 `diagnostics.threshold` at 0 whatever the file sets (`set_option`, and
-`set_option ... in` before a command, term or tactic). With `lean`, a
+`set_option ... in` before a command, term or tactic), except in the
+commands `#guard_msgs` checks, which run without them. With `lean`, a
 file's own `set_option` wins, and code other than `set_option` can change
 them under the driver too: such a file is profiled again without counts,
-and the reason names the option and the line.
+and the reason names the option and the line. With `lean`, the file's
+`set_option`s are read by Lean's parser (the driver's `--set-options`);
+when they cannot all be read (no driver for that Lean, or a command that
+does not parse without elaborating the file), the file has no counts, and
+the reason says so.
 
 Counts that were asked for and are missing are never dropped silently: the
 text report ends with "no exact counts (--counts) for N of M files" and the
@@ -408,8 +413,11 @@ declarations, longer than `lake build` takes on a large file. Heartbeats
 change: they keep Lean's parallel elaboration. A file cannot turn
 `Elab.async` back on: leanprof-elab-driver keeps it off whatever the file
 sets. With `lean` (no driver), a file's `set_option Elab.async true` wins:
-that file's declarations are then left out of the report, the file says
-`"sequential": false` and why (`times_missing`), and so does the report.
+that file's times are then left out of the report (its declarations',
+its own, and from the report's total and operation kinds), the file says
+`"sequential": false` and why (`times_missing`), and so does the report:
+such a partial report is compared with none, by `compare`, `elab
+--since-last` or `leanprof html`.
 Reports from earlier versions measured times in parallel: `compare` and
 `elab --since-last` do not compare them with new ones, and say why.
 A command Lean expands into another (`theorem Foo.bar` into `namespace Foo

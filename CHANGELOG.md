@@ -37,19 +37,41 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   package's stash before. Every package is known before anything is built,
   with or without `--no-deps`: the workspace is loaded first, so a fresh
   clone (no manifest yet) has its dependencies downloaded and listed before
-  the build, not during it. And each package builds where Lake says it does
-  (its `buildDir`, from `lake env`: each package's Lean library and binary
-  directories are inside it), not in an assumed `.lake/build`: the objects
-  set aside, the objects listed, `doctor`'s scan and the executable run are
-  those of the configured directories. What a run set aside is recorded in
+  the build, not during it. And each package builds where Lake says it does,
+  not in an assumed `.lake/build`: the objects set aside, the objects
+  listed, `doctor`'s scan and the executable run are those of the
+  configured directories. Each package's `buildDir` comes from the
+  project's Lake itself: `leanprof-lake-builds` (LeanprofLakeHelper.lean),
+  built with the project's Lean the first time it is needed (about a
+  second, kept in `~/.cache/leanprof/lake-builds`), loads the workspace with
+  that Lean's Lake and prints each package's `buildDir`, `irDir` and
+  `binDir`. No directory `lake env` prints names a `buildDir`: with
+  `leanLibDir = "artifacts/lib"` and `binDir = "artifacts/bin"`, their
+  common parent was deeper than it and the instrumented `bld/ir` objects
+  stayed. A package whose objects are outside its `buildDir` (`irDir`) is
+  refused rather than half set aside. What a run set aside is recorded in
   `.lake/leanprof/builds/` with the directory it came from, so it is put
   back without asking Lake again; stashes left by v0.1.0 in
   `.lake/leanprof/normal-objects` of each package are still put back.
+  Setting aside is a transaction: a stash is `incomplete` until every
+  object is in it, an object crosses filesystems (a dependency on another
+  disk than the project: EXDEV) as a copy compared byte for byte before the
+  original goes, and an incomplete stash puts back what it holds and
+  deletes nothing; putting back a complete one removes the instrumented
+  objects once (`cleared`), so an interrupted restore never deletes normal
+  objects already back. Before, a failed move left an empty stash that the
+  rollback took for complete, deleting the dependency's normal objects.
+  And the stash was never put back at all (a scan's default `skip` matched
+  every absolute path): the normal objects were deleted and Lake compiled
+  them again; they now come back byte for byte, as documented.
   `scripts/interrupt-check.py` covers a fresh clone with and without
-  `--no-deps`, `--no-deps` with a dependency never built, the artifact
-  cache and `doctor` on a project with a git dependency, once with Lake's
-  default build directories and once with `buildDir` configured in both
-  packages.
+  `--no-deps` (also when the link fails), `--no-deps` with a dependency
+  never built, the artifact cache and `doctor` on a project with a git
+  dependency, with Lake's default build directories, with `buildDir`
+  configured in both packages, and with the root's `leanLibDir` and
+  `binDir` deeper than its `buildDir`; and a prebuilt path dependency on
+  another filesystem (/dev/shm) than the project, put back byte for byte,
+  and with `cp` failing on its second object.
 - `explain --static` counted the copies of a function once per caller (#9):
   `readPinned` and `checkStep` each "confirmed" the 117 copies (403.8 MiB)
   that the run counted in `Sha256.pad`, which both call. A flag found
@@ -104,7 +126,17 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   afterwards, so code other than `set_option` that changes them is seen
   too. With `lean` (no driver), where a file's `set_option` wins, and when
   the driver sees such a change, the file is profiled again without
-  counts and `counts_missing` says which option, on which line.
+  counts and `counts_missing` says which option, on which line. With
+  `lean`, the file's `set_option`s are read by Lean's own parser (the
+  driver's `--set-options`: the file's imports and setup loaded, every
+  command parsed as `lean` parses it, those that do the file's work not
+  run), not by a scan of lines, which missed a value on the next line;
+  when they cannot all be read (no driver for that Lean, a command that
+  does not parse without elaborating the file), the file's counts and
+  times are said to be missing, with why. Under `#guard_msgs`, a `set_option
+  ... in` (`maxHeartbeats`) turned the counters back on for the guarded
+  command, the guard failed and the whole file lost its counts: the
+  commands `#guard_msgs` checks keep them off.
 - The `Kernel` kind total and the per-file kernel columns disagreed (#8):
   5.3 G heartbeats against 2.3 G on the project. The columns split each
   command by its first child (an `Elab.async` task whose first child was
@@ -147,7 +179,16 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   beside one made a declaration at a time: the difference file says
   `comparable: false` with the `reason` and how each was `measured`, and
   `compare` says why and exits with 2 (`comparable` and `reason` in
-  `compare --json`); heartbeats compare as before.
+  `compare --json`); heartbeats compare as before. A file left out that way
+  had only its declaration rows dropped: its own total, the report's and
+  the operation kinds' kept the waits (5.1 s for a 1.3 s process). All of
+  that file's times now go (its counts stay), the text marks the file, and
+  such a report is `time, partial`: not compared with any report, not even
+  another partial one. `leanprof html` compared what `compare` refuses (a
+  1 s declaration made a declaration at a time against 4 s in parallel
+  showed a 300% regression): it now uses the same rule, shows both reports
+  and says why they are not compared (`incomparable` in the page's data).
+  New `scripts/check-html-incomparable.py` (CI).
 
 ### `elab --why`: unfold your own wrapper first
 

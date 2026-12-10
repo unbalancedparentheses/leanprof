@@ -14,6 +14,7 @@ import LeanprofHtml
 import LeanprofLive
 import LeanprofElab
 import Leanprof.BuildMem
+import LeanprofLakeBuilds
 
 /-!
 # `lake exe leanprof`
@@ -391,82 +392,42 @@ def workspacePackages (deps : Bool := true) : IO (Array FilePath) := do
     if ← dir.isDir then dirs := dirs.push dir
   return dirs
 
-/-- A package's build directory (its `buildDir`, absolute), where Lake puts
-its compiled objects; `root`: the root package's. -/
-structure PackageBuild where
-  dir : FilePath
-  /-- Its binary directory (absolute), where Lake puts its executables. -/
-  bin : FilePath
-  root : Bool
-  deriving Inhabited, BEq
-
-/-- The deepest directory containing both `a` and `b` (absolute paths). -/
-def commonDir (a b : FilePath) : FilePath :=
-  let rec go : List String → List String → List String
-    | x :: xs, y :: ys => if x == y then x :: go xs ys else []
-    | _, _ => []
-  ⟨"/".intercalate (go (a.toString.splitOn "/") (b.toString.splitOn "/"))⟩
-
-/-- The packages' build directories in what `lake env` prints (`KEY=VALUE`
-lines), root first. Lake puts each package's Lean library directory in
-`LEAN_PATH` and its binary directory in `PATH`, in the same order (the
-workspace's packages, the root last), before its own directories (under
-`LEAN_SYSROOT` and `LAKE_HOME`; `LEAN_PATH` is unset when asking, so nothing
-else follows). Both are inside the package's `buildDir` (`lib/lean` and `bin`
-by default), which is their deepest common directory. -/
-def parseBuilds (env : String) : Except String (Array PackageBuild) := do
-  let vars := (env.splitOn "\n").filterMap fun l => match l.splitOn "=" with
-    | k :: v :: rest => some (k, "=".intercalate (v :: rest))
-    | _ => none
-  let get (k : String) := ((vars.find? (·.1 == k)).map (·.2)).getD ""
-  let entries (k : String) := ((get k).splitOn ":").filter (!·.isEmpty)
-  let lake := #[get "LEAN_SYSROOT", get "LAKE_HOME"].filter (!·.isEmpty)
-  let isLake (p : String) := lake.any fun d => p == d || p.startsWith (d ++ "/")
-  let libs := (entries "LEAN_PATH").takeWhile (!isLake ·)
-  if libs.isEmpty then throw "`lake env` names no package's Lean library directory (LEAN_PATH)"
-  let bins := entries "PATH"
-  let mut out := #[]
-  for i in [0:libs.length] do
-    let lib : FilePath := libs[i]!
-    let some bin := bins[i]? | throw s!"`lake env` names no binary directory (PATH) for the package of {lib}"
-    let dir := commonDir lib bin
-    -- an absolute path that is not `/`: a directory of the package's own
-    unless lib.isAbsolute && dir.components.length > 2 do
-      throw s!"cannot tell the build directory of the package of {lib} from `lake env` (binaries in {bin})"
-    out := out.push { dir, bin, root := i + 1 == libs.length }
-  return out.reverse
+open Leanprof.LakeBuilds (PackageBuild)
 
 initialize buildsMemo : IO.Ref (Option (FilePath × Array PackageBuild)) ← IO.mkRef none
 
 /-- The build directory of each package of the workspace (`deps := false`:
-the root's only), root first, as Lake reports it (`parseBuilds`): a package's
-`buildDir` may be configured. Loading the workspace resolves the dependencies
+the root's only), root first, as the project's Lake reports it
+(`Leanprof.LakeBuilds.query`): a package's `buildDir` may be configured, and
+so may the directories under it. `lake env` first resolves the dependencies
 Lake has not downloaded yet (a fresh clone, no manifest), with their output
-visible, so that every package is known before anything is built. Asked once
-per directory and process. -/
+visible, so that every package is known before anything is built, and names
+the project's Lean. Asked once per directory and process. -/
 def workspaceBuilds (deps : Bool := true) : IO (Array PackageBuild) := do
   let cwd ← IO.currentDir
   if let some (d, bs) ← buildsMemo.get then
     if d == cwd then return if deps then bs else bs.filter (·.root)
   let child ← IO.Process.spawn {
-    cmd := "lake", args := #["env", "env"], env := #[("LEAN_PATH", none)]
+    cmd := "lake", args := #["env", "printenv", "LEAN_SYSROOT"], env := #[("LEAN_PATH", none)]
     stdin := .null, stdout := .piped, stderr := .inherit }
   let out ← child.stdout.readToEnd
   let rc ← child.wait
   if rc != 0 then
     throw <| IO.userError s!"`lake env` failed (exit code {rc}): leanprof asks Lake where each package builds"
-  match parseBuilds out with
-  | .ok bs =>
-    buildsMemo.set (some (cwd, bs))
-    return if deps then bs else bs.filter (·.root)
-  | .error e => throw <| IO.userError e
+  let sysroot := out.trimAscii.toString
+  if sysroot.isEmpty then throw <| IO.userError "`lake env` names no Lean (LEAN_SYSROOT)"
+  let bs ← Leanprof.LakeBuilds.query sysroot
+  buildsMemo.set (some (cwd, bs))
+  return if deps then bs else bs.filter (·.root)
 
 /-- leanprof's files in the project (`.lake/leanprof`, absolute): what scans of
 a build directory skip, in case one contains it (`buildDir = ".lake"`). -/
 def stateDir : IO FilePath := return (← IO.currentDir) / ".lake" / "leanprof"
 
-/-- Whether `p` is `dir` or inside it. -/
-def isUnder (p dir : FilePath) : Bool := p == dir || p.toString.startsWith (dir.toString ++ "/")
+/-- Whether `p` is `dir` or inside it; never for an empty `dir` (no directory: the
+`skip` of the scans below, by default). -/
+def isUnder (p dir : FilePath) : Bool :=
+  !dir.toString.isEmpty && (p == dir || p.toString.startsWith (dir.toString ++ "/"))
 
 /-- Delete compiled C objects (`*.c.o*`) under `dir`, except under `skip`; returns how many. -/
 partial def removeObjects (dir : FilePath) (skip : FilePath := "") : IO Nat := do
@@ -490,23 +451,66 @@ def legacyStashDir (pkg : FilePath) : FilePath := pkg / ".lake" / "leanprof" / "
 its normal objects, set aside so that Lake recompiles them through the wrapper;
 or `kept` lists the objects left in place (`--no-deps`: a dependency's), as they
 were before the build, so that those Lake compiled through the wrapper (never
-built before, or out of date) are the ones that differ afterwards. -/
+built before, or out of date) are the ones that differ afterwards.
+
+Setting aside is a transaction: `incomplete` exists while objects are being
+moved into `objects/`, and goes once all of them are. Only a complete stash
+means that the build directory's objects are instrumented (the build starts
+after every stash is complete): putting it back removes them first, then
+writes `cleared`, so that putting back again after an interruption removes
+none of the normal objects already back. An incomplete stash puts back what it
+holds and removes nothing. -/
 def buildsDir : IO FilePath := return (← stateDir) / "builds"
 
+/-- Whether `e` is EXDEV (a rename across filesystems). -/
+def isCrossDevice : IO.Error → Bool
+  | .unsupportedOperation 18 _ => true
+  | _ => false
+
+/-- Move the file `src` to `dst`, replacing it: a rename, or across filesystems
+(a dependency elsewhere than the project, EXDEV) a copy with its times
+(`cp -p`, Lake may compare them) to a temporary file next to `dst`, compared
+with `src` byte for byte, renamed to `dst`; only then is `src` removed. Either
+way, `src` is gone only once `dst` holds it. -/
+def moveFile (src dst : FilePath) : IO Unit := do
+  try IO.FS.rename src dst
+  catch e =>
+    unless isCrossDevice e do throw e
+    -- no `.c.o` in its name: no scan takes it for an object
+    let tmp := (dst.parent.getD ".") / ".leanprof-copy"
+    let cp ← IO.Process.output { cmd := "cp", args := #["-p", src.toString, tmp.toString], stdin := .null }
+    let same ← if cp.exitCode != 0 then pure false else
+      try pure ((← IO.FS.readBinFile src) == (← IO.FS.readBinFile tmp)) catch _ => pure false
+    unless same do
+      try IO.FS.removeFile tmp catch _ => pure ()
+      throw <| IO.userError s!"cannot move {src} to {dst} (another filesystem, and copying failed): {cp.stderr.trimAscii}"
+    IO.FS.rename tmp dst
+    IO.FS.removeFile src
+
 /-- Move compiled C objects (`*.c.o*`, with Lake's trace files) from `src`
-to the same place under `dst`, except under `skip`; returns how many. -/
-partial def moveObjects (src dst : FilePath) (skip : FilePath := "") : IO Nat := do
+to the same place under `dst` (`moveFile`), except under `skip`; returns how
+many. `keepExisting`: an object already at its place under `dst` stays, and
+the one under `src` goes (an incomplete stash put back: the one in the build
+directory is the original, the stash's a copy of it not yet removed). -/
+partial def moveObjects (src dst : FilePath) (skip : FilePath := "") (keepExisting := false) : IO Nat := do
   unless ← src.isDir do return 0
   if isUnder src skip then return 0
   let mut n := 0
   for e in ← src.readDir do
     if ← e.path.isDir then
-      n := n + (← moveObjects e.path (dst / e.fileName) skip)
+      n := n + (← moveObjects e.path (dst / e.fileName) skip keepExisting)
     else if (e.fileName.splitOn ".c.o").length > 1 then
       IO.FS.createDirAll dst
-      IO.FS.rename e.path (dst / e.fileName)
+      if keepExisting && (← (dst / e.fileName).pathExists) then IO.FS.removeFile e.path
+      else moveFile e.path (dst / e.fileName)
       n := n + 1
   return n
+
+/-- Write `text` to `path` whole or not at all: to a temporary file, then a rename. -/
+def writeFileAtomic (path : FilePath) (text : String) : IO Unit := do
+  let tmp := path.toString ++ ".tmp"
+  IO.FS.writeFile tmp text
+  IO.FS.rename tmp path
 
 /-- The compiled objects under `dir` (`*.c.o*`, with Lake's trace files), except
 under `skip`, each as `path<TAB>size<TAB>modified`: what tells an object left in
@@ -559,8 +563,16 @@ def restoreObjects : IO Unit := do
         let dir : FilePath := (← IO.FS.readFile rec_).trimAscii.toString
         let stash := e.path / "objects"
         if ← stash.isDir then
-          discard <| removeObjects dir skip
-          discard <| moveObjects stash dir
+          if ← (e.path / "incomplete").pathExists then
+            -- set aside partway (a failure or a signal while setting aside), so nothing
+            -- was built: every object in the build is normal, and those set aside go back
+            discard <| moveObjects stash dir (keepExisting := true)
+          else
+            -- every normal object is set aside: those in the build are instrumented
+            unless ← (e.path / "cleared").pathExists do
+              discard <| removeObjects dir skip
+              writeFileAtomic (e.path / "cleared") ""
+            discard <| moveObjects stash dir
         let kept := e.path / "kept"
         if ← kept.pathExists then
           let before := Std.HashSet.ofList ((← IO.FS.readFile kept).splitOn "\n")
@@ -588,16 +600,19 @@ def stashObjects (builds : Array PackageBuild) (deps : Bool) : IO (Nat × Nat) :
     let b := builds[i]
     let rec_ := (← buildsDir) / toString i
     IO.FS.createDirAll rec_
-    IO.FS.writeFile (rec_ / "build-dir") b.dir.toString
+    writeFileAtomic (rec_ / "build-dir") b.dir.toString
     if deps || b.root then
       -- the stash marks the package even when empty: what is built in it now
-      -- is instrumented and goes afterwards
+      -- is instrumented and goes afterwards; until every object is in it, it is
+      -- `incomplete` (`buildsDir`)
+      writeFileAtomic (rec_ / "incomplete") ""
       IO.FS.createDirAll (rec_ / "objects")
       let moved ← moveObjects b.dir (rec_ / "objects") skip
+      IO.FS.removeFile (rec_ / "incomplete")
       n := n + moved
       if moved > 0 then pkgs := pkgs + 1
     else
-      IO.FS.writeFile (rec_ / "kept") ("\n".intercalate (← objectStamps b.dir skip).toList)
+      writeFileAtomic (rec_ / "kept") ("\n".intercalate (← objectStamps b.dir skip).toList)
   return (n, pkgs)
 
 /-- The text every object compiled by leanprof's compiler wrapper carries
@@ -2927,7 +2942,7 @@ def driverStatus : IO (String × String) := do
     if Lean.githash == theirs then return ("bundled", p.toString)
   let pre ← try pure (← IO.Process.output { cmd := "lean", args := #["--print-prefix"] }).stdout.trimAscii.toString
     catch _ => return ("unavailable", "")
-  let dir ← Leanprof.Elab.cachedDriverDir pre theirs
+  let dir ← Leanprof.Elab.driverHelper.cachedDir pre theirs
   let p := dir / Leanprof.Elab.driverExe
   return if ← p.pathExists then ("cached", p.toString) else ("on_first_use", p.toString)
 

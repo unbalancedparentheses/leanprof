@@ -16,7 +16,9 @@ said `sequential: true` with times 3.9 times the process's wall time. `lean`
 (`--no-driver`) lets the file win: then no declaration's time is reported, the
 file and the report say `sequential: false`, and why. A command of the file's
 own that turns it on is seen by the driver after the command, with the same
-outcome. And a time profile made in parallel (as all were before) is not
+outcome. None of that file's times stays in the report (its total, the
+report's, the operation kinds'), and such a partial report is compared with
+none. And a time profile made in parallel (as all were before) is not
 compared with one made a declaration at a time, by `elab --since-last` or
 `compare`: their difference is how they were measured.
 
@@ -107,6 +109,27 @@ try:
         check(f"{what}: ... no declaration's time is reported, and why",
               not times and said in why and j.get("times_missing") == [{"reason": why, "files": [name + ".lean"]}],
               (times, why, j.get("times_missing")))
+    # the times of a file whose declarations were elaborated in parallel are all left out: its
+    # declarations', its own, the report's and the operation kinds' (they included the waits:
+    # 5.1 s for a 1.3 s process); with a file timed one declaration at a time, the report's
+    # costs are that file's, and the report is partial: not compared, not even with itself
+    p = subprocess.run([LP, "elab", "--no-driver", "--out", "mixed.json", "P.lean", "Top.lean"], cwd=d,
+                       capture_output=True, text=True)
+    mj = json.load(open(os.path.join(d, "mixed.json"))) if p.returncode == 0 else {}
+    fm = {f["file"]: f for f in mj.get("files", [])}
+    top, pf = fm.get("Top.lean", {}), fm.get("P.lean", {})
+    kinds = sum(k["total"] for k in mj.get("kinds", []))
+    check("a file elaborated in parallel: its own times are left out (file total, elab, kernel)",
+          top.get("times_missing") and all(top.get(k) == 0 for k in ("total", "elab", "kernel", "compile", "lint")), top)
+    check("... and the report's total and operation kinds are the other file's, within its process's wall time",
+          pf.get("total", 0) > 0 and mj.get("total") == pf.get("total") and 0 < kinds <= pf.get("wall_ns", 0)
+          and mj.get("total", 0) <= pf.get("wall_ns", 0),
+          (mj.get("total"), kinds, pf.get("total"), pf.get("wall_ns")))
+    c = subprocess.run([LP, "compare", "--json", "mixed.json", "mixed.json"], cwd=d, capture_output=True, text=True)
+    cj = json.loads(c.stdout) if c.stdout.strip() else {}
+    check("compare: two reports that leave files' times out are not compared (exit code 2), and why",
+          c.returncode == 2 and cj.get("comparable") is False and "leave some files' times out" in cj.get("reason", ""),
+          (c.returncode, c.stdout[-800:]))
     # a time profile made in parallel (as every one before `sequential` was recorded) is not
     # compared with one made a declaration at a time: `elab --since-last` and `compare`
     p = subprocess.run([LP, "elab", "--since-last", "P.lean"], cwd=d, capture_output=True, text=True)

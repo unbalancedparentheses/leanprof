@@ -1,4 +1,5 @@
 import LeanprofElab
+import LeanprofLakeBuilds
 
 /-! Tests of `leanprof elab`'s trace reading (LeanprofElab.lean), on traces in
 the format `lean --json -Dtrace.profiler=true` prints. -/
@@ -186,12 +187,30 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
   let flags ← sharedLibFlags ((← Lean.findSysroot) / "lib" / "lean")
   check "elab: a driver is linked against Lean's core shared libraries"
     (flags.contains "-lleanshared" && flags.contains "-lInit_shared" && !flags.contains "-lLake_shared") s!"{flags}"
-  let d1 ← cachedDriverDir "/a/lean" "0123456789abcdef"
-  let d2 ← cachedDriverDir "/b/lean" "0123456789abcdef"
-  let d3 ← cachedDriverDir "/a/lean" "0123456789abcdef"
+  let d1 ← driverHelper.cachedDir "/a/lean" "0123456789abcdef"
+  let d2 ← driverHelper.cachedDir "/b/lean" "0123456789abcdef"
+  let d3 ← driverHelper.cachedDir "/a/lean" "0123456789abcdef"
   check "elab: drivers are cached by Lean commit and directory"
     (d1 == d3 && d1 != d2 && (d1.fileName.getD "").startsWith "0123456789ab-" && d1.parent.bind (·.fileName) == some "drivers")
     s!"{d1} {d2}"
+  -- where each package builds: the project's Lake says, through `leanprof-lake-builds`
+  if let some disk ← (try some <$> IO.FS.readFile "LeanprofLakeHelper.lean" catch _ => pure none) then
+    check "lake builds: the helper source compiled into the command is LeanprofLakeHelper.lean"
+      (Leanprof.LakeBuilds.helperSource == disk) ""
+  let lb ← Leanprof.LakeBuilds.helper.cachedDir "/a/lean" "0123456789abcdef"
+  check "lake builds: the helper is cached apart from the drivers, linked against Lake"
+    (lb.parent.bind (·.fileName) == some "lake-builds" && Leanprof.LakeBuilds.helper.libs == #["Lake_shared"]) s!"{lb}"
+  let line (root : Bool) (dir build ir bin : String) : String :=
+    s!"\{\"root\":{root},\"dir\":\"{dir}\",\"build_dir\":\"{build}\",\"ir_dir\":\"{ir}\",\"bin_dir\":\"{bin}\"}"
+  let out := line false "/p/../dep" "/p/../dep/out" "/p/../dep/out/ir" "/p/../dep/out/bin" ++ "\n" ++
+    line true "/p" "/p/bld" "/p/bld/ir" "/p/bld/artifacts/bin" ++ "\n"
+  check "lake builds: each package's buildDir as Lake says, root first, paths without `..`"
+    ((Leanprof.LakeBuilds.parse out).toOption == some #[{ dir := "/p/bld", bin := "/p/bld/artifacts/bin", root := true },
+      { dir := "/dep/out", bin := "/dep/out/bin", root := false }]) s!"{repr (Leanprof.LakeBuilds.parse out |>.toOption)}"
+  check "lake builds: objects outside the buildDir, a buildDir that is the package, no root: refused"
+    ((Leanprof.LakeBuilds.parse (line true "/p" "/p/bld" "/p/ir" "/p/bld/bin")).toOption.isNone &&
+     (Leanprof.LakeBuilds.parse (line true "/p" "/p" "/p/ir" "/p/bin")).toOption.isNone &&
+     (Leanprof.LakeBuilds.parse (line false "/p" "/p/bld" "/p/bld/ir" "/p/bld/bin")).toOption.isNone) ""
   check "elab: a command named without the `set_option … in` and `open … in` before it"
     (dropInPrefix "set_option maxHeartbeats 400000 in open Foo Bar in theorem t : True := trivial" ==
       "theorem t : True := trivial" && dropInPrefix "open Foo" == "open Foo" &&

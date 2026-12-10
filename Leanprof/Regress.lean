@@ -33,23 +33,30 @@ def jarr (j : Json) (k : String) : Array Json := (j.getObjVal? k >>= Json.getArr
 
 /-- How an `elab` report's costs were measured: `heartbeats` (whatever the order Lean
 elaborated in: waiting for a thread does not change them); `time, one declaration at a
-time` (`sequential`: each declaration's time is its own work); or `time, declarations in
-parallel` (Lean's parallel elaboration: a declaration's time includes waiting for a worker
-thread and sharing the CPU with others, which is how every time profile was made before
-`sequential` was recorded, and what a file that turns `Elab.async` back on gets). -/
+time` (`sequential`: each declaration's time is its own work); `time, partial` (a time
+profile some of whose files turned `Elab.async` back on: their times include waiting for a
+worker thread, so they are left out, `times_missing`, and the report's totals and operation
+kinds cover the other files only); or `time, declarations in parallel` (Lean's parallel
+elaboration: a declaration's time includes waiting for a worker thread and sharing the CPU
+with others, which is how every time profile was made before `sequential` was recorded). -/
 def elabMeasurement (j : Json) : String :=
   if jstr j "unit" == "heartbeats" then "heartbeats"
   else if (j.getObjValAs? Bool "sequential").toOption.getD false then "time, one declaration at a time"
+  else if !(jarr j "times_missing").isEmpty then "time, partial (some files' times left out)"
   else "time, declarations in parallel"
 
 /-- Why the costs of two `elab` reports cannot be put side by side, or none: they were
-measured differently (`elabMeasurement`). A time profile made in parallel is several times
-one made a declaration at a time, on the same code. -/
+measured differently (`elabMeasurement`; a time profile made in parallel is several times
+one made a declaration at a time, on the same code), or one leaves some files' times out
+(its totals and operation kinds are of the other files, and which files are left out
+depends on the run). -/
 def elabIncomparable (b n : Json) : Option String :=
   let mb := elabMeasurement b
   let mn := elabMeasurement n
-  if mb == mn then none
-  else some s!"the reports were measured differently ({mb} vs {mn}): their costs cannot be compared"
+  if mb != mn then some s!"the reports were measured differently ({mb} vs {mn}): their costs cannot be compared"
+  else if !(jarr b "times_missing").isEmpty || !(jarr n "times_missing").isEmpty then
+    some s!"the reports leave some files' times out ({mb}): their costs cannot be compared"
+  else none
 def jnat (j : Json) (k : String) : Nat := (jnum j k).toUInt64.toNat
 
 /-- How many entries `elab` keeps per line in `causes`, and in `repeated` and per

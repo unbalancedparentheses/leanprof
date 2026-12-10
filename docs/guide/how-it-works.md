@@ -43,11 +43,17 @@ Lake does not notice a new `LEAN_CC`, so `run`, `stat`, `measure` and `top`
 move the compiled objects (`*.c.o*` with Lake's trace files) of the root
 package and of every dependency out of their build directories, into
 `.lake/leanprof/builds/` (each with the directory it came from). A
-package's build directory is its `buildDir`, as Lake reports it: `lake
-env` puts each package's Lean library directory in `LEAN_PATH` and its
-binary directory in `PATH`, and both are inside it. Asking Lake loads the
-workspace, so dependencies a fresh clone has not downloaded yet are
-downloaded first, and set aside like the others. Lake then recompiles
+package's build directory is its `buildDir`, as the project's Lake reports
+it: `leanprof-lake-builds`, built with the project's Lean the first time it
+is needed (about a second; kept in `~/.cache/leanprof/lake-builds`), loads
+the workspace with that Lean's Lake and prints each package's `buildDir`,
+`irDir` and `binDir` (`lake env` prints only directories under them, which
+are configurable too). `lake env` runs first, so dependencies a fresh clone
+has not downloaded yet are downloaded, and set aside like the others.
+Setting aside is a transaction: a package's stash is marked incomplete
+until every object is in it; an object on another filesystem than the
+project is copied, compared byte for byte, and only then removed; an
+incomplete stash puts back what it holds and removes nothing. Lake then recompiles
 every package's C through the wrapper, so copies inside a dependency are
 seen with no setup. With `--no-deps`, a dependency's objects stay where
 they are and are listed; the ones Lake compiles through the wrapper all the

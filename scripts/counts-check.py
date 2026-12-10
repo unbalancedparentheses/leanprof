@@ -22,7 +22,15 @@ And three that turn Lean's counters off themselves:
   `counts: true` and no counters); `lean` lets the file's options win, so the
   file has no counts there and the report says why;
 - `Proj/C.lean`: a command of the file's own that turns them off: the driver
-  sees it after the command and the file has no counts, with why.
+  sees it after the command and the file has no counts, with why;
+- `Proj/M.lean`: `set_option diagnostics` with its value `false` on the next
+  line: `lean` lets it win, and the options are read with Lean's parser, so the
+  file has no counts and the report says why (a line scan missed it).
+
+And `Proj/G.lean`: `#guard_msgs` around `set_option maxHeartbeats ... in` a
+`decide +kernel` theorem. The commands `#guard_msgs` checks run without the
+counters; the `set_option ... in` there must not turn them back on (the
+guard would fail on them, and the file be profiled again without counts).
 
 Checks: W and A have their counts, with the driver and (W) with `lean`; N has
 none, and the text, stderr and the JSON (`counts_missing`, per file and
@@ -57,7 +65,18 @@ package proj where
   leanOptions := #[⟨`warningAsError, true⟩]
 @[default_target] lean_lib Proj
 """,
-    "Proj.lean": "import Proj.A\nimport Proj.W\nimport Proj.N\nimport Proj.S\nimport Proj.C\n",
+    "Proj.lean": "import Proj.A\nimport Proj.W\nimport Proj.N\nimport Proj.S\nimport Proj.C\nimport Proj.M\nimport Proj.G\n",
+    "Proj/M.lean": """set_option diagnostics
+  false
+def m (n : Nat) : Nat := n + 6
+theorem m_pos (n : Nat) : m n > 5 := by simp [m]
+""",
+    "Proj/G.lean": """def g (n : Nat) : Nat := n + 5
+theorem g_pos (n : Nat) : g n > 4 := by simp [g]
+#guard_msgs in
+set_option maxHeartbeats 200000 in
+theorem g_pow : 2 ^ 10 = 1024 := by decide +kernel
+""",
     "Proj/S.lean": """set_option diagnostics false
 def s (n : Nat) : Nat := n + 3
 theorem s_pos (n : Nat) : s n > 2 := by
@@ -167,6 +186,19 @@ try:
     check("driver: a command of the file that turns the counters off: no counts, and why",
           f.get("counts") is False and "code other than `set_option` changed `diagnostics`" in reason
           and j.get("counts_missing") == [{"reason": reason, "files": ["Proj/C.lean"]}], (f, p.stderr[-1500:]))
+
+    p, j = elab(d, "--no-driver", "--counts", "Proj/M.lean")
+    f = files(j).get("Proj/M.lean", {})
+    reason = f.get("counts_missing", "")
+    check("lean: set_option diagnostics with its value on the next line wins: no counts, and why",
+          f.get("counts") is False and "`diagnostics` (line 1)" in reason
+          and j.get("counts_missing") == [{"reason": reason, "files": ["Proj/M.lean"]}], (f, p.stderr[-1500:]))
+
+    p, j = elab(d, "--counts", "Proj/G.lean")
+    f = files(j).get("Proj/G.lean", {})
+    check("driver: a set_option ... in under #guard_msgs does not turn the counters on there, and the file keeps its counts",
+          f.get("errors") == 0 and f.get("counts") is True and f.get("counts_missing") == "" and "g" in counted_names(j),
+          (f, sorted(counted_names(j))[:20], p.stderr[-1500:]))
 
     p, j = elab(d, "--compact", "--counts", "Proj/A.lean")
     miss = j.get("counts_missing") or [{}]

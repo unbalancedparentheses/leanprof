@@ -172,6 +172,17 @@ lean_lib LeanprofElab where
   roots := #[`LeanprofElab, `LeanprofElabRange, `Tests.Elab, `Tests.Regress, `Tests.ElabWhy]
   needs := #[elabDriverSrc, memstatSrc]
 
+/-- `leanprof-lake-builds`'s source, compiled into the command with `include_str`:
+`run` and `doctor` build it with the project's Lean to ask that Lean's Lake where
+each package builds. -/
+input_file lakeHelperSrc where
+  path := "LeanprofLakeHelper.lean"
+  text := true
+
+/-- Where each package builds, from the project's Lake (`LeanprofLakeBuilds.lean`). -/
+lean_lib LeanprofLakeBuilds where
+  needs := #[lakeHelperSrc]
+
 /-- The driver's memory readings (`c/memstat.c`, `--memory`). -/
 target memstat_o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "memstat.o"

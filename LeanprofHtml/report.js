@@ -68,7 +68,10 @@ for (const r of D.reports) {
   by[c][r.role === "base" ? "base" : "cur"] = r;
 }
 const run = by.run && by.run.cur, runB = by.run && by.run.base;
-const elab = by.elab && by.elab.cur, elabB = by.elab && by.elab.base;
+// two compile-time reports measured differently (`leanprof compare` refuses them too): each is
+// shown, neither is compared with the other
+const elabApart = (D.incomparable || []).find((x) => x.kind === "elab");
+const elab = by.elab && by.elab.cur, elabB = elabApart ? null : by.elab && by.elab.base;
 const meas = by.measure && by.measure.cur, measB = by.measure && by.measure.base;
 const sampled = !!run && run.kind === "sample";
 const hbUnit = (rep) => !!rep && rep.data.unit === "heartbeats";
@@ -1161,7 +1164,8 @@ function selectTab(hash) {
 for (const t of tabs) nav.append(h("button", { "data-id": t.id, onclick: () => selectTab(t.id) }, t.label, t.count != null ? h("span", { class: "n" }, fN(t.count)) : null));
 const foot = h("footer", null, "Made by leanprof html (github.com/unbalancedparentheses/leanprof) from " + D.reports.length + " report" + (D.reports.length === 1 ? "" : "s") +
   " in " + D.project + ". Source lines were read when the page was made and may have changed since.");
-app.replaceChildren(head, verdict || "", tiles, nav, mainEl, foot, drawer, tip);
+const apart = elabApart ? h("div", { class: "verdict bad", id: "incomparable" }, "Compile-time reports not compared: " + elabApart.reason) : null;
+app.replaceChildren(head, apart || "", verdict || "", tiles, nav, mainEl, foot, drawer, tip);
 if (!tabs.length) mainEl.append(h("div", { class: "empty" }, "These reports contain nothing to show."));
 setTheme(getTheme());
 selectTab(location.hash.slice(1) || (pairs.length && totalRegressions ? "diff" : tabs[0] && tabs[0].id));
