@@ -29,9 +29,23 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   compiles now carries a marker (`c/instrumented.h`), and `leanprof doctor`
   scans the build of every package, dependencies included, and removes
   instrumented objects no run set aside (`removed_instrumented_objects` in
-  `doctor --json`); it checked only the root package's stash before.
-  `scripts/interrupt-check.py` covers `--no-deps`, the artifact cache and
-  `doctor` on a project with a git dependency.
+  `doctor --json`, each with its `build_dir`); it checked only the root
+  package's stash before. Every package is known before anything is built,
+  with or without `--no-deps`: the workspace is loaded first, so a fresh
+  clone (no manifest yet) has its dependencies downloaded and listed before
+  the build, not during it. And each package builds where Lake says it does
+  (its `buildDir`, from `lake env`: each package's Lean library and binary
+  directories are inside it), not in an assumed `.lake/build`: the objects
+  set aside, the objects listed, `doctor`'s scan and the executable run are
+  those of the configured directories. What a run set aside is recorded in
+  `.lake/leanprof/builds/` with the directory it came from, so it is put
+  back without asking Lake again; stashes left by v0.1.0 in
+  `.lake/leanprof/normal-objects` of each package are still put back.
+  `scripts/interrupt-check.py` covers a fresh clone with and without
+  `--no-deps`, `--no-deps` with a dependency never built, the artifact
+  cache and `doctor` on a project with a git dependency, once with Lake's
+  default build directories and once with `buildDir` configured in both
+  packages.
 - `explain --static` counted the copies of a function once per caller (#9):
   `readPinned` and `checkStep` each "confirmed" the 117 copies (403.8 MiB)
   that the run counted in `Sha256.pad`, which both call. A flag found

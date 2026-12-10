@@ -41,11 +41,17 @@ reads.
 
 Lake does not notice a new `LEAN_CC`, so `run`, `stat`, `measure` and `top`
 move the compiled objects (`*.c.o*` with Lake's trace files) of the root
-package and of every dependency in `lake-manifest.json` (git packages under
-`.lake/packages`, path packages where they are) to
-`<package>/.lake/leanprof/normal-objects/`. Lake then recompiles every
-package's C through the wrapper, so copies inside a dependency are seen
-with no setup. Afterwards the instrumented objects are deleted and the
+package and of every dependency out of their build directories, into
+`.lake/leanprof/builds/` (each with the directory it came from). A
+package's build directory is its `buildDir`, as Lake reports it: `lake
+env` puts each package's Lean library directory in `LEAN_PATH` and its
+binary directory in `PATH`, and both are inside it. Asking Lake loads the
+workspace, so dependencies a fresh clone has not downloaded yet are
+downloaded first, and set aside like the others. Lake then recompiles
+every package's C through the wrapper, so copies inside a dependency are
+seen with no setup. With `--no-deps`, a dependency's objects stay where
+they are and are listed; the ones Lake compiles through the wrapper all the
+same (never built, or out of date) are removed afterwards. Afterwards the instrumented objects are deleted and the
 normal ones moved back, with the normal executable, so the next `lake build`
 recompiles nothing. A run that was interrupted (or used `--keep`) is undone
 at the start of the next one, and by `leanprof doctor`.

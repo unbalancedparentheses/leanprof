@@ -123,8 +123,9 @@
           "items": {
             "type": "object",
             "properties": {
-              "package": {
-                "type": "string"
+              "build_dir": {
+                "type": "string",
+                "description": "the package's build directory (its `buildDir`, as Lake reports it), relative to the project when inside it"
               },
               "objects": {
                 "type": "integer",
@@ -132,11 +133,11 @@
               }
             },
             "required": [
-              "package",
+              "build_dir",
               "objects"
             ]
           },
-          "description": "instrumented objects no run had set aside (an older leanprof, a build with LEAN_CC set to the wrapper, Lake's artifact cache), found in the build of each package, dependencies included, and removed with Lake's records of them, so that the next `lake build` compiles them normally"
+          "description": "instrumented objects no run had set aside (an older leanprof, a build with LEAN_CC set to the wrapper, Lake's artifact cache), found in the build directory of each package, dependencies included, and removed with Lake's records of them, so that the next `lake build` compiles them normally"
         }
       },
       "required": [
