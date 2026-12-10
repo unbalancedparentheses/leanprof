@@ -19,7 +19,7 @@ def report : Json := Json.mkObj [
   ("elab", Json.bool true), ("unit", Json.str "heartbeats"), ("why", Json.bool true),
   ("scopes", Json.arr #[
     Json.mkObj [("pos", Json.str "A.lean:10"), ("name", Json.str "theorem big"), ("key", Json.str "A.lean big"),
-      ("total_ns", toJson (1000000 : Nat)), ("elab_ns", toJson (900000 : Nat)), ("kernel_ns", toJson (100000 : Nat)),
+      ("total", toJson (1000000 : Nat)), ("elab", toJson (900000 : Nat)), ("kernel", toJson (100000 : Nat)),
       ("causes", Json.arr #[
         Json.mkObj [("name", Json.str "Foo.f"), ("kind", Json.str "unfold"), ("amount", toJson (150000 : Nat)),
           ("count", toJson (40 : Nat)), ("where", Json.str "A/Defs.lean:3")],
@@ -30,7 +30,7 @@ def report : Json := Json.mkObj [
         Json.mkObj [("problem", Json.str "OfNat ?m.n 2"), ("count", toJson (3 : Nat)), ("amount", toJson (70000 : Nat))]]),
       ("repeated", Json.arr #[]), ("counts", Json.arr #[])],
     Json.mkObj [("pos", Json.str "A.lean:30"), ("name", Json.str "theorem small"), ("key", Json.str "A.lean small"),
-      ("total_ns", toJson (20000 : Nat)), ("elab_ns", toJson (20000 : Nat)), ("kernel_ns", toJson (0 : Nat))]]),
+      ("total", toJson (20000 : Nat)), ("elab", toJson (20000 : Nat)), ("kernel", toJson (0 : Nat))]]),
   ("ranges", Json.arr #[
     Json.mkObj [("range", Json.str "A.lean:12:3-12:20"), ("pos", Json.str "A.lean:12"), ("kind", Json.str "tactic"),
       ("syntax", Json.str "Lean.Parser.Tactic.simp"), ("text", Json.str "simp [h]"), ("amount", toJson (300000 : Nat)),
@@ -54,7 +54,7 @@ def wrapperReport : Json := Json.mkObj [
   ("elab", Json.bool true), ("unit", Json.str "ns"), ("why", Json.bool true),
   ("scopes", Json.arr #[
     Json.mkObj [("pos", Json.str "R.lean:20"), ("name", Json.str "theorem rtl_uo_eq"), ("key", Json.str "R.lean rtl_uo_eq"),
-      ("total_ns", toJson (115000000000 : Nat)), ("elab_ns", toJson (115000000000 : Nat)), ("kernel_ns", toJson (0 : Nat)),
+      ("total", toJson (115000000000 : Nat)), ("elab", toJson (115000000000 : Nat)), ("kernel", toJson (0 : Nat)),
       ("causes", Json.arr #[
         Json.mkObj [("name", Json.str "LambdaHDL.HEnv.bvs"), ("kind", Json.str "unfold"), ("amount", toJson (57500000000 : Nat)),
           ("count", toJson (2 : Nat)), ("where", Json.str ".lake/packages/lambda-hdl/LambdaHDL/Core/Expr.lean:19")],
@@ -62,7 +62,7 @@ def wrapperReport : Json := Json.mkObj [
           ("count", toJson (2 : Nat)), ("where", Json.str ".lake/packages/lambda-hdl/LambdaHDL/Core/Module.lean:407")]]),
       ("repeated", Json.arr #[]), ("counts", Json.arr #[])],
     Json.mkObj [("pos", Json.str "R.lean:40"), ("name", Json.str "theorem tiny"), ("key", Json.str "R.lean tiny"),
-      ("total_ns", toJson (7000000 : Nat)), ("elab_ns", toJson (7000000 : Nat)), ("kernel_ns", toJson (0 : Nat))]]),
+      ("total", toJson (7000000 : Nat)), ("elab", toJson (7000000 : Nat)), ("kernel", toJson (0 : Nat))]]),
   ("wrappers", Json.arr #[
     Json.mkObj [("pos", Json.str "R.lean:19"), ("end_line", toJson (26 : Nat)), ("name", Json.str "Plumb.chipOutputs"),
       ("written", Json.str "chipOutputs"), ("reaches", toJson #["Plumb.outputsOf"])],

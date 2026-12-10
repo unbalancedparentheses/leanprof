@@ -61,7 +61,7 @@ setTimeout(() => {
   level("project", "Folders and modules");
   const data = JSON.parse(doc.getElementById("leanprof-data").textContent);
   const elab = data.reports.find((r) => r.kind === "elab" && r.role !== "base");
-  const files = elab.data.files.slice().sort((a, b) => b.total_ns - a.total_ns);
+  const files = elab.data.files.slice().sort((a, b) => b.total - a.total);
   const file = opt("--module") || files[0].file;
   w.history.pushState(null, "", "#project~f=" + encodeURIComponent(file));
   w.dispatchEvent(new w.PopStateEvent("popstate"));

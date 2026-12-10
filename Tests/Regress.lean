@@ -12,8 +12,8 @@ open Lean Leanprof.Regress
 def report (causes repeated counts : Array Json) (threshold : Nat := 10000) (withCounts := true) (total : Nat := 1000) : Json :=
   Json.mkObj [("elab", true), ("unit", "heartbeats"), ("threshold", toJson threshold), ("counts", Json.bool withCounts),
     ("scopes", Json.arr #[Json.mkObj [("key", "F.lean d"), ("pos", "F.lean:1"), ("name", "theorem d"),
-      ("total_ns", toJson total), ("elab_ns", toJson total), ("kernel_ns", toJson (0 : Nat)),
-      ("compile_ns", toJson (0 : Nat)), ("lint_ns", toJson (0 : Nat)),
+      ("total", toJson total), ("elab", toJson total), ("kernel", toJson (0 : Nat)),
+      ("compile", toJson (0 : Nat)), ("lint", toJson (0 : Nat)),
       ("causes", Json.arr causes), ("repeated", Json.arr repeated), ("counts", Json.arr counts)]])]
 
 def cause (name kind : String) (amount count : Nat) : Json :=
@@ -54,7 +54,7 @@ def run (check' : String → Bool → String → StateT Nat IO Unit) : StateT Na
     ((e.work.find? (·.name == "new")).any fun r => r.base.isNone && r.delta?.isNone)
   -- reports from before causes were recorded
   let old := Json.mkObj [("elab", true), ("unit", "heartbeats"), ("scopes", Json.arr #[Json.mkObj [("key", "F.lean d"),
-    ("total_ns", toJson (1 : Nat))]])]
+    ("total", toJson (1 : Nat))]])]
   let e := explainOf old (report #[cause "f" "whnf" 5000 30] #[] #[])
   check "regress: an old report is not attributed, and says why"
     (e.work.isEmpty && e.notes.any fun n => has n "base report does not record")
@@ -114,7 +114,7 @@ def run (check' : String → Bool → String → StateT Nat IO Unit) : StateT Na
     ((jstr w "headline").startsWith "whnf reduces f" && (jarr w "notes").isEmpty) w.compress
   let withFile (j : Json) (errors : Nat) : Json :=
     j.setObjVal! "files" (Json.arr #[Json.mkObj [("file", "F.lean"), ("errors", toJson errors)]])
-  let other := Json.mkObj [("key", "F.lean e"), ("pos", "F.lean:9"), ("name", "theorem e"), ("total_ns", toJson (50000 : Nat))]
+  let other := Json.mkObj [("key", "F.lean e"), ("pos", "F.lean:9"), ("name", "theorem e"), ("total", toJson (50000 : Nat))]
   let twoDecls := (report #[] #[] #[]).setObjVal! "scopes" (Json.arr ((jarr (report #[] #[] #[]) "scopes").push other))
   check "delta: a declaration after an error is not reported gone"
     (jarr (Leanprof.Delta.compute (withFile twoDecls 0) (withFile (report #[] #[] #[]) 1)) "decls").isEmpty

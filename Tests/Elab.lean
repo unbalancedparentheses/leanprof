@@ -65,6 +65,45 @@ def summary (a : Acc) : String :=
     sorted (a.consts.toArray.map fun (k, c) => s!"{k} {c.kind} {c.cost} {c.count} {c.sites.size} {sorted (c.diag.toArray.map toString)}"),
     sorted (a.lines.toArray.map fun (k, c) => s!"{k} {c.total} {c.elaboration} {c.name} {c.top} {c.consts.size}"))
 
+/-- A heartbeat report of version 3, whose `*_ns` fields held heartbeats (issue #7). -/
+def v3 : Lean.Json := Lean.Json.parse ("{\"version\":3,\"elab\":true,\"unit\":\"heartbeats\",\"wall_ns\":5000," ++
+  "\"scopes\":[{\"name\":\"theorem t\",\"pos\":\"F.lean:1\",\"total_ns\":5000,\"elab_ns\":4000," ++
+  "\"kernel_ns\":1000,\"compile_ns\":0,\"lint_ns\":0,\"top\":[{\"op\":\"simp\",\"amount\":300}]}]," ++
+  "\"files\":[{\"file\":\"F.lean\",\"total_ns\":5000,\"elab_ns\":4000,\"kernel_ns\":1000,\"compile_ns\":0," ++
+  "\"lint_ns\":0,\"wall_ns\":2000000000}]}") |>.toOption.get!
+
+open Leanprof.Contract in
+/-- Reports of other versions: version 3 read under version 4's names, version 4 as is,
+anything else refused with a message that says what to do. -/
+def upgrade (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat IO Unit := do
+  let n (j : Lean.Json) (k : String) : Option Nat := (j.getObjValAs? Nat k).toOption
+  let keys (j : Lean.Json) : List String := match j with
+    | .obj kvs => kvs.toArray.toList.map (·.1)
+    | _ => []
+  match upgradeReport v3 with
+  | .error e => check "elab: a version-3 report is read" false e
+  | .ok j =>
+    let s := ((j.getObjValAs? (Array Lean.Json) "scopes").toOption.getD #[])[0]!
+    let f := ((j.getObjValAs? (Array Lean.Json) "files").toOption.getD #[])[0]!
+    let top := ((s.getObjValAs? (Array Lean.Json) "top").toOption.getD #[])[0]!
+    check "elab: a version-3 report is read under version 4's names, nothing left in a *_ns field but nanoseconds"
+      (n j "version" == some elabReportVersion && n j "total" == some 5000 && n s "total" == some 5000 &&
+        n s "elab" == some 4000 && n s "kernel" == some 1000 && n f "total" == some 5000 && n f "elab" == some 4000 &&
+        n f "wall_ns" == some 2000000000 && n top "amount" == some 300 &&
+        (keys j ++ keys s ++ keys f).all (fun k => !k.endsWith "_ns" || k == "wall_ns") && !(keys j).contains "wall_ns" &&
+        (j.getObjVal? "schema").toOption == some (schema "elab" elabSchemaVersion))
+      j.compress
+    check "elab: a version-4 report is read as it is" (match upgradeReport j with | .ok k => k == j | .error _ => false) ""
+  let refused (v : Nat) (says : String) : Bool := match upgradeReport (v3.setObjVal! "version" (Lean.toJson v)) with
+    | .error e => (e.splitOn says).length > 1
+    | .ok _ => false
+  check "elab: a report newer than this leanprof is refused, saying to update"
+    (refused (elabReportVersion + 1) "update leanprof") ""
+  check "elab: a report older than version 3 is refused, saying to profile again" (refused 2 "profile again") ""
+  check "elab: reports of other commands are not touched"
+    (let run := Lean.Json.mkObj [("version", Lean.toJson 3), ("wall_ns", Lean.toJson 7)]
+     match upgradeReport run with | .ok k => k == run | .error _ => false) ""
+
 def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat IO Unit := do
   let nodes := parseTrace sample
   check "elab: untimed unfold and simp lines are part of the tree"
@@ -257,5 +296,6 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
       s!"grand={a.grand} errors={← errors.get}"
     check s!"elab: descriptions that are never reported are not kept ({chunk}-byte reads)"
       ((← kept.get) * 4 < big.utf8ByteSize) s!"kept={← kept.get} of {big.utf8ByteSize}"
+  upgrade check
 
 end Tests.Elab

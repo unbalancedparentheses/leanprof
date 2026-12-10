@@ -120,10 +120,10 @@ if (elab) {
   const f = fAmt(elab), best = new Map();
   for (const s of arr(elab.data, "scopes")) {
     if (!isPos(s.pos)) continue;
-    const t = num(s, "total_ns");
+    const t = num(s, "total");
     const ops = arr(s, "top").map((o) => "\n  " + f(num(o, "amount")) + "  " + o.op).join("");
-    const tip = "compile cost: elaboration " + f(num(s, "elab_ns")) + ", kernel " + f(num(s, "kernel_ns")) + ", compiler " +
-      f(num(s, "compile_ns")) + ", linters " + f(num(s, "lint_ns")) + (ops ? "\ncostliest operations:" + ops : "");
+    const tip = "compile cost: elaboration " + f(num(s, "elab")) + ", kernel " + f(num(s, "kernel")) + ", compiler " +
+      f(num(s, "compile")) + ", linters " + f(num(s, "lint")) + (ops ? "\ncostliest operations:" + ops : "");
     const b = best.get(s.pos);
     if (!b || b.t < t) best.set(s.pos, { t, label: "⚙ " + f(t) + " to compile", tip });
   }
@@ -378,9 +378,9 @@ function compileTree() {
   for (const s of arr(elab.data, "scopes")) {
     const [file] = isPos(s.pos) ? splitPos(s.pos) : [s.pos || "?"];
     if (!files.has(file)) files.set(file, []);
-    const parts = [["elaboration", "elab_ns", "elab"], ["kernel", "kernel_ns", "kernel"], ["compiler", "compile_ns", "compile"], ["linters", "lint_ns", "lint"]]
+    const parts = [["elaboration", "elab", "elab"], ["kernel", "kernel", "kernel"], ["compiler", "compile", "compile"], ["linters", "lint", "lint"]]
       .map(([n, k, kind]) => ({ n, v: num(s, k), k: kind })).filter((p) => p.v > 0).sort((a, b) => b.v - a.v);
-    files.get(file).push({ n: (s.name || s.pos).slice(0, 80), v: num(s, "total_ns"), p: s.pos, k: "elab", c: parts });
+    files.get(file).push({ n: (s.name || s.pos).slice(0, 80), v: num(s, "total"), p: s.pos, k: "elab", c: parts });
   }
   const c = [...files].map(([n, kids]) => ({ n, v: sum(kids, (k) => k.v), k: "file", c: kids.sort((a, b) => b.v - a.v) })).sort((a, b) => b.v - a.v);
   return { n: "compile", v: sum(c, (x) => x.v), k: "file", c };
@@ -389,10 +389,12 @@ function compileTree() {
 // ---------- comparison (the rules of `leanprof compare`) ----------
 function scopeMap(rep) {
   const m = new Map();
+  // an elab report's costs are in its unit (`total`), a run's in nanoseconds
+  const tk = rep.data.elab ? "total" : "total_ns";
   for (const s of arr(rep.data, "scopes")) {
     const k = s.key || s.name + " " + s.pos;
     const e = m.get(k) || { t: 0, c: 0, small: false };
-    e.t += num(s, "total_ns"); e.c += num(s, "calls"); e.small = e.small || isSmall(s, "total_ns"); m.set(k, e);
+    e.t += num(s, tk); e.c += num(s, "calls"); e.small = e.small || isSmall(s, "total_ns"); m.set(k, e);
   }
   return m;
 }
@@ -506,12 +508,12 @@ function runTiles() {
 }
 function elabTiles() {
   const d = elab.data, f = fAmt(elab), out = [];
-  const tot = (x) => sum(arr(x, "scopes"), (s) => num(s, "total_ns"));
+  const tot = (x) => sum(arr(x, "scopes"), (s) => num(s, "total"));
   out.push(tile(hbUnit(elab) ? "compile heartbeats" : "compile time", f(tot(d)), hbUnit(elab) ? "exact, nearly the same on every run" : "wall time, noisy", elabB ? { base: tot(elabB.data), cur: tot(d) } : null, f));
   out.push(tile("lines with cost", fN(arr(d, "scopes").length), new Set(arr(d, "scopes").map((s) => isPos(s.pos) ? splitPos(s.pos)[0] : s.pos)).size + " files"));
   if (arr(d, "repeated").length) out.push(tile("repeated work", fN(arr(d, "repeated").length), "operations done more than once"));
-  const top = arr(d, "scopes").slice().sort((a, b) => num(b, "total_ns") - num(a, "total_ns"))[0];
-  if (top) out.push(tile("costliest line", top.name || top.pos, f(num(top, "total_ns")) + " · " + top.pos));
+  const top = arr(d, "scopes").slice().sort((a, b) => num(b, "total") - num(a, "total"))[0];
+  if (top) out.push(tile("costliest line", top.name || top.pos, f(num(top, "total")) + " · " + top.pos));
   return out;
 }
 function measTiles() {
@@ -624,11 +626,11 @@ if (run) {
 }
 
 if (elab) {
-  const d = elab.data, f = fAmt(elab), all = sum(arr(d, "scopes"), (s) => num(s, "total_ns"));
+  const d = elab.data, f = fAmt(elab), all = sum(arr(d, "scopes"), (s) => num(s, "total"));
   addTab("compile", "Compile time", arr(d, "scopes").length, () => panel(null,
     "Compile cost per line: elaboration, kernel, compiler and linters" + (hbUnit(elab) ? ", in heartbeats (exact)." : ", in wall time (noisy; --heartbeats is exact)."),
-    table(arr(d, "scopes"), [col("declaration", "name", (v) => h("span", { class: "mono" }, v), { wrap: true }), pcol("where", "pos"), ncol("total", "total_ns", f, { bar: true }),
-      { t: "%", v: (r) => (all ? num(r, "total_ns") / all * 100 : 0), f: fPct, num: true }, ncol("elaboration", "elab_ns", f), ncol("kernel", "kernel_ns", f), ncol("compiler", "compile_ns", f), ncol("linters", "lint_ns", f),
+    table(arr(d, "scopes"), [col("declaration", "name", (v) => h("span", { class: "mono" }, v), { wrap: true }), pcol("where", "pos"), ncol("total", "total", f, { bar: true }),
+      { t: "%", v: (r) => (all ? num(r, "total") / all * 100 : 0), f: fPct, num: true }, ncol("elaboration", "elab", f), ncol("kernel", "kernel", f), ncol("compiler", "compile", f), ncol("linters", "lint", f),
       { t: "costliest operation", v: (r) => (arr(r, "top")[0] ? arr(r, "top")[0].op : ""), f: (v, r) => (v ? h("span", { class: "mono", title: arr(r, "top").map((o) => f(num(o, "amount")) + "  " + o.op).join("\n") }, f(num(arr(r, "top")[0], "amount")) + "  " + v) : ""), wrap: true }],
     { what: "lines" })));
   if (arr(d, "ranges").length) addTab("ranges", "Source ranges", arr(d, "ranges").length, () => panel(null,
@@ -658,7 +660,7 @@ if (elab) {
 // (#project~f=FILE~d=POS~r=RANGE, or ~p=FOLDER), so the back button and links work.
 const PV = elab ? (function () {
   const f = fAmt(elab), exact = hbUnit(elab) && (!elabB || hbUnit(elabB));
-  const PARTS = [["elaboration", "elab_ns"], ["kernel", "kernel_ns"], ["compiler", "compile_ns"], ["linters", "lint_ns"]];
+  const PARTS = [["elaboration", "elab"], ["kernel", "kernel"], ["compiler", "compile"], ["linters", "lint"]];
   const parseRange = (s) => {
     const m = /^(.*):(\d+):(\d+)-(\d+):(\d+)$/.exec(s || "");
     return m ? { file: m[1], l1: +m[2], c1: +m[3], l2: +m[4], c2: +m[5] } : null;
@@ -674,7 +676,7 @@ const PV = elab ? (function () {
       const fl = fileOfPos(s.pos);
       if (!decls.has(fl)) decls.set(fl, []);
       decls.get(fl).push(s);
-      if (!files.has(fl)) files.set(fl, { file: fl, module: fl, total_ns: 0, elab_ns: 0, kernel_ns: 0, compile_ns: 0, lint_ns: 0, synthetic: true });
+      if (!files.has(fl)) files.set(fl, { file: fl, module: fl, total: 0, elab: 0, kernel: 0, compile: 0, lint: 0, synthetic: true });
     }
     // A declaration's work can be traced on several lines (its kernel check, proofs
     // elaborated apart): those lines share its key. One declaration per key and file.
@@ -685,18 +687,18 @@ const PV = elab ? (function () {
       lines.set(fl, ss);
       if (files.get(fl).synthetic) {
         const e = files.get(fl);
-        for (const s of ss) { e.total_ns += num(s, "total_ns"); for (const [, k] of PARTS) e[k] += num(s, k); }
+        for (const s of ss) { e.total += num(s, "total"); for (const [, k] of PARTS) e[k] += num(s, k); }
       }
       const groups = new Map();
       for (const s of ss) {
         const k = declKey(s);
         let g = groups.get(k);
         if (!g) {
-          g = { key: k, name: s.name, pos: s.pos, _line: s._line, total_ns: 0, top: [], unfolded: [], _lines: [] };
+          g = { key: k, name: s.name, pos: s.pos, _line: s._line, total: 0, top: [], unfolded: [], _lines: [] };
           for (const [, pk] of PARTS) g[pk] = 0;
           groups.set(k, g);
         }
-        g.total_ns += num(s, "total_ns");
+        g.total += num(s, "total");
         for (const [, pk] of PARTS) g[pk] += num(s, pk);
         g.top.push(...arr(s, "top"));
         for (const u of arr(s, "unfolded")) {
@@ -751,9 +753,9 @@ const PV = elab ? (function () {
   const folderOf = (file) => { const i = file.lastIndexOf("/"); return i < 0 ? "" : file.slice(0, i); };
   function under(idx, folder) { return [...idx.files.values()].filter((x) => folder === "" || x.file.startsWith(folder + "/")); }
   function agg(xs) {
-    const o = { total_ns: 0, files: xs.length, decls: 0, errors: 0 };
+    const o = { total: 0, files: xs.length, decls: 0, errors: 0 };
     for (const [, k] of PARTS) o[k] = 0;
-    for (const x of xs) { o.total_ns += num(x, "total_ns"); o.errors += num(x, "errors") > 0 ? 1 : 0; for (const [, k] of PARTS) o[k] += num(x, k); }
+    for (const x of xs) { o.total += num(x, "total"); o.errors += num(x, "errors") > 0 ? 1 : 0; for (const [, k] of PARTS) o[k] += num(x, k); }
     return o;
   }
   const rangeKey = (r) => (r._p ? r._p.file : "") + "|" + r._dkey + "|" + r.kind + "|" + r.syntax + "|" + r.text + "|" + r._occ;
@@ -818,25 +820,25 @@ const PV = elab ? (function () {
   const findDecl = (file, pos) => (cur.decls.get(file) || []).find((s) => s.pos === pos);
   // ---------- pieces shared by the levels ----------
   function levelTiles(o, b) {
-    const t = [tile(exact ? "compile heartbeats" : "compile time", f(o.total_ns), exact ? "exact" : "noisy; --heartbeats is exact", b ? { base: b.total_ns, cur: o.total_ns } : null, f)];
-    for (const [n, k] of PARTS) t.push(tile(n, f(num(o, k)), o.total_ns > 0 ? fPct(num(o, k) / o.total_ns * 100) : "", b ? { base: num(b, k), cur: num(o, k) } : null, f));
+    const t = [tile(exact ? "compile heartbeats" : "compile time", f(o.total), exact ? "exact" : "noisy; --heartbeats is exact", b ? { base: b.total, cur: o.total } : null, f)];
+    for (const [n, k] of PARTS) t.push(tile(n, f(num(o, k)), o.total > 0 ? fPct(num(o, k) / o.total * 100) : "", b ? { base: num(b, k), cur: num(o, k) } : null, f));
     return h("div", { class: "tiles pv-tiles" }, t);
   }
   function partsBar(o) {
-    const tot = num(o, "total_ns") || 1;
+    const tot = num(o, "total") || 1;
     return h("div", { class: "pv-parts", title: PARTS.map(([n, k]) => n + " " + f(num(o, k))).join(", ") },
       PARTS.map(([, k], i) => h("i", { class: "p" + i, style: "width:" + (num(o, k) / tot * 100).toFixed(2) + "%" })));
   }
   const legend = h("div", { class: "legend" }, PARTS.map(([n], i) => h("span", null, h("i", { class: "pv-sw p" + i }), n)));
-  const pctOf = (all, k) => ({ t: "%", v: (r) => (all > 0 ? amtOf(r, k || "total_ns") / all * 100 : 0), f: fPct, num: true });
+  const pctOf = (all, k) => ({ t: "%", v: (r) => (all > 0 ? amtOf(r, k || "total") / all * 100 : 0), f: fPct, num: true });
   function declTable(rows, baseRows, all, what) {
-    rows = withBase(rows, baseRows, declKey, (s) => num(s, "total_ns"));
+    rows = withBase(rows, baseRows, declKey, (s) => num(s, "total"));
     return table(rows, [
       { t: "declaration", v: (r) => r.name || r.pos, f: (_v, r) => (r._gone ? h("span", { class: "mono muted" }, shortName(r)) : link(h("span", { class: "mono" }, shortName(r)), { f: fileOfPos(r.pos), d: r.pos })), wrap: true },
-      pcol("where", "pos"), { t: "total", v: (r) => amtOf(r, "total_ns"), f: (v) => f(v), num: true, bar: true }, ...baseCols("total_ns", baseRows != null), pctOf(all),
-      { t: "parts", v: (r) => amtOf(r, "elab_ns"), f: (_v, r) => partsBar(r) },
+      pcol("where", "pos"), { t: "total", v: (r) => amtOf(r, "total"), f: (v) => f(v), num: true, bar: true }, ...baseCols("total", baseRows != null), pctOf(all),
+      { t: "parts", v: (r) => amtOf(r, "elab"), f: (_v, r) => partsBar(r) },
       { t: "costliest operation", v: (r) => (arr(r, "top")[0] ? arr(r, "top")[0].op : ""), f: (v, r) => (v ? h("span", { class: "mono" }, f(num(arr(r, "top")[0], "amount")) + "  " + v) : ""), wrap: true }],
-    { what: what || "declarations", rowClass: rowCls("total_ns"), sort: 2 });
+    { what: what || "declarations", rowClass: rowCls("total"), sort: 2 });
   }
   function repTable(rows, baseRows, inFile) {
     rows = withBase(rows, baseRows, opKey, (o) => num(o, "total"));
@@ -883,15 +885,15 @@ const PV = elab ? (function () {
       bRows = [...bk].map(([p, xs]) => Object.assign(agg(xs), { name: p.split("/").pop() + "/", key: "dir " + p, _dir: p }))
         .concat(bFiles.filter((x) => !childOf(x)).map((x) => Object.assign({}, x, { name: x.file.split("/").pop(), key: "module " + (x.module || x.file) })));
     }
-    const all = o.total_ns;
-    const childTable = table(withBase(rows, bRows, (r) => r.key, (r) => num(r, "total_ns")), [
+    const all = o.total;
+    const childTable = table(withBase(rows, bRows, (r) => r.key, (r) => num(r, "total")), [
       { t: rows.some((r) => r._dir) ? "folder or module" : "module", v: (r) => r.name, f: (v, r) => (r._gone ? h("span", { class: "mono muted" }, v) : link(h("span", { class: "mono" }, v), r._dir ? { p: r._dir } : { f: r.file })), wrap: true },
-      { t: "total", v: (r) => amtOf(r, "total_ns"), f: (v) => f(v), num: true, bar: true }, ...baseCols("total_ns"), pctOf(all),
-      { t: "parts", v: (r) => amtOf(r, "elab_ns"), f: (_v, r) => partsBar(r) },
+      { t: "total", v: (r) => amtOf(r, "total"), f: (v) => f(v), num: true, bar: true }, ...baseCols("total"), pctOf(all),
+      { t: "parts", v: (r) => amtOf(r, "elab"), f: (_v, r) => partsBar(r) },
       { t: "modules", v: (r) => (r._dir ? num(r, "files") : 1), f: fN, num: true },
       { t: "wall", v: (r) => num(r, "wall_ns"), f: (v, r) => (r._dir || !v ? "" : fNs(v)), num: true, tip: "the module's own elaboration process, imports included (noisy)" },
       { t: "errors", v: (r) => num(r, "errors"), f: (v, r) => (v ? h("span", { class: "tag bad", title: r.first_error || "" }, r._dir ? v + " files" : "error") : ""), num: true }],
-    { what: "folders and modules", rowClass: rowCls("total_ns"), sort: 1 });
+    { what: "folders and modules", rowClass: rowCls("total"), sort: 1 });
     const decls = files.flatMap((x) => cur.decls.get(x.file) || []);
     const bDecls = base ? bFiles.flatMap((x) => base.decls.get(x.file) || []) : null;
     // repeated work and definitions: the whole project's lists, or a folder's sum of its files'
@@ -902,9 +904,9 @@ const PV = elab ? (function () {
     const bReps = base ? (top ? arr(base.d, "repeated") : bHas("repeated") ? sumLists(bFiles, opKey, "repeated", "total") : null) : null;
     const consts = top ? arr(cur.d, "constants").filter((c) => num(c, "amount") > 0) : sumLists(files, constKey, "unfolded", "amount");
     const bConsts = base ? (top ? arr(base.d, "constants").filter((c) => num(c, "amount") > 0) : bHas("unfolded") ? sumLists(bFiles, constKey, "unfolded", "amount") : null) : null;
-    const tree = { n: folder || D.project, v: all, k: "file", c: rows.filter((r) => num(r, "total_ns") > 0).map((r) => r._dir
-      ? { n: r.name, v: num(r, "total_ns"), k: "file", c: under(cur, r._dir).map((x) => ({ n: x.file.split("/").pop(), v: num(x, "total_ns"), k: "file" })).sort((a, b) => b.v - a.v) }
-      : { n: r.name, v: num(r, "total_ns"), k: "file", c: (cur.decls.get(r.file) || []).map((s) => ({ n: shortName(s), v: num(s, "total_ns"), p: s.pos, k: "elab" })).sort((a, b) => b.v - a.v) }).sort((a, b) => b.v - a.v) };
+    const tree = { n: folder || D.project, v: all, k: "file", c: rows.filter((r) => num(r, "total") > 0).map((r) => r._dir
+      ? { n: r.name, v: num(r, "total"), k: "file", c: under(cur, r._dir).map((x) => ({ n: x.file.split("/").pop(), v: num(x, "total"), k: "file" })).sort((a, b) => b.v - a.v) }
+      : { n: r.name, v: num(r, "total"), k: "file", c: (cur.decls.get(r.file) || []).map((s) => ({ n: shortName(s), v: num(s, "total"), p: s.pos, k: "elab" })).sort((a, b) => b.v - a.v) }).sort((a, b) => b.v - a.v) };
     return [levelTiles(o, b),
       panel(top ? "Folders and modules" : "In " + folder + "/", fN(files.length) + " modules, " + fN(decls.length) + " declarations with cost. Click a folder or module to go down a level." + (base ? " Compared with " + elabB.path + ": modules by name." : ""), legend, childTable),
       tree.c.length ? panel("Where it went", "Each box's width is its share; click to zoom.", flame(tree, { fmt: f })) : null,
@@ -922,10 +924,10 @@ const PV = elab ? (function () {
     return [levelTiles(x, bx),
       x.first_error ? panel("Error", "Lean stopped on this module; costs stop at the error.", h("pre", { class: "mono pv-err" }, x.first_error)) : null,
       panel("Declarations in " + file, (x.module ? "Module " + x.module + ". " : "") + fN(decls.length) + " declarations and commands with cost" + (num(x, "wall_ns") ? "; the module's process took " + fNs(num(x, "wall_ns")) + " of wall time, imports included" : "") + ". Click one for its terms and tactics.",
-        legend, declTable(decls, bDecls, num(x, "total_ns"))),
+        legend, declTable(decls, bDecls, num(x, "total"))),
       arr(x, "repeated").length ? panel("Repeated work in this module", "Its 10 costliest repeated operations: how often and what they cost here, and in all files.", repTable(arr(x, "repeated"), bx ? bx.repeated || null : base ? [] : null, true)) : null,
       arr(x, "unfolded").length ? panel("Definitions behind the work in this module", DEFS_NOTE + " Its 10 costliest; sites are declarations of this module.", constTable(arr(x, "unfolded"), bx ? bx.unfolded || null : base ? [] : null, "declarations")) : null,
-      ranges.length ? panel("Costliest terms and tactics", "By exact source range; inclusive (a tactic contains those under it).", rangeTable(ranges, bRanges, num(x, "total_ns"))) : null];
+      ranges.length ? panel("Costliest terms and tactics", "By exact source range; inclusive (a tactic contains those under it).", rangeTable(ranges, bRanges, num(x, "total"))) : null];
   }
   function rangeTable(rows, baseRows, all, tree) {
     rows = withBase(rows, baseRows, rangeKey, (r) => num(r, "amount"));
@@ -970,10 +972,10 @@ const PV = elab ? (function () {
           arr(s, "top").map((o) => h("tr", null, h("td", { class: "num" }, f(num(o, "amount"))), h("td", { class: "wrap mono" }, o.op))))))) : null,
         arr(s, "unfolded").length ? h("div", null, h("h3", { class: "pv-h3" }, "Definitions behind its work"), constTable(arr(s, "unfolded"), bs ? bs.unfolded || null : base ? [] : null, "sites in all")) : null,
         s._lines.length > 1 ? h("div", null, h("h3", { class: "pv-h3" }, "Lines its work was traced on"), h("p", { class: "note" }, "Lean traces some of a declaration's work at its own line (proofs elaborated apart, the kernel check); the declaration is their sum."),
-          table(s._lines, [pcol("line", "pos"), ncol("total", "total_ns", f, { bar: true }), ...PARTS.map(([n, k]) => ncol(n, k, f))], { what: "lines", sort: 1 })) : null),
+          table(s._lines, [pcol("line", "pos"), ncol("total", "total", f, { bar: true }), ...PARTS.map(([n, k]) => ncol(n, k, f))], { what: "lines", sort: 1 })) : null),
       rows.length ? panel("Terms and tactics", "Every term and tactic over the threshold that starts in this declaration, in source order, each under the one that contains it (inclusive). Click one for its source." +
         (arr(elab.data, "ranges").length < num(elab, "ranges_total") ? " This page keeps the " + fN(arr(elab.data, "ranges").length) + " costliest of " + fN(num(elab, "ranges_total")) + " ranges." : ""),
-        table(rows, [ord, ...rangeTableCols(num(s, "total_ns"))], { what: "terms and tactics", rowClass: rowCls("amount"), sort: 0, asc: true }))
+        table(rows, [ord, ...rangeTableCols(num(s, "total"))], { what: "terms and tactics", rowClass: rowCls("amount"), sort: 0, asc: true }))
         : panel("Terms and tactics", elab.data.exact_ranges ? "No term or tactic of this declaration is over the threshold (or kept in this page)." : "This report has no exact ranges: it was made with `lean` (another Lean, or --no-driver)."),
       panel("Source", "The lines this page kept, with the editor's hints.", sourceSpan(file, s._line, end, (n) => ownLines.has(n)))];
   }
@@ -992,7 +994,7 @@ const PV = elab ? (function () {
     const bAmt = br && br.length ? sum(br, (x) => num(x, "amount")) : null;
     const kv = (rows) => h("div", { class: "kv" }, rows.flatMap(([k, v]) => [h("div", null, k), h("div", null, v)]));
     return [panel(r.kind + " " + (r.syntax || "").split(".").pop(), null, kv([["source", h("span", { class: "mono" }, r.text)], ["range", h("span", { class: "mono" }, r.range)],
-        ["cost", f(num(r, "amount")) + (num(r, "count") > 1 ? " over " + fN(num(r, "count")) + " elaborations" : "") + (s && num(s, "total_ns") ? " · " + fPct(num(r, "amount") / num(s, "total_ns") * 100) + " of its declaration" : "")],
+        ["cost", f(num(r, "amount")) + (num(r, "count") > 1 ? " over " + fN(num(r, "count")) + " elaborations" : "") + (s && num(s, "total") ? " · " + fPct(num(r, "amount") / num(s, "total") * 100) + " of its declaration" : "")],
         ...(base ? [["base", bAmt == null ? "not in the base" : f(bAmt) + " → " + change(bAmt, num(r, "amount"), f)]] : []),
         ["declaration", s ? link(shortName(s), { f: file, d: pos }) : "?"]])),
       kids.length ? panel("Inside it", "The terms and tactics elaborated within this range.", table(kids.map((k, i) => Object.assign(k, { _order: i })),

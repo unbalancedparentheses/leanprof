@@ -20,7 +20,7 @@ F = "Demo/Simp.lean"
 
 def scope(name, line, total):
     return {"key": f"{F} {name}", "name": f"theorem {name} : True := by simp", "pos": f"{F}:{line}",
-            "total_ns": total, "elab_ns": total, "kernel_ns": 0, "compile_ns": 0, "lint_ns": 0}
+            "total": total, "elab": total, "kernel": 0, "compile": 0, "lint": 0}
 
 
 def rng(l1, c1, l2, c2, amount):
@@ -28,12 +28,12 @@ def rng(l1, c1, l2, c2, amount):
             "syntax": "Lean.Parser.Tactic.simp", "text": "simp"}
 
 
-report = {"version": 3, "elab": True, "project": True, "unit": "heartbeats", "exact_ranges": True,
-          "threshold": 1000, "wall_ns": 1000000,
-          "files": [{"file": F, "module": "Demo.Simp", "key": "module Demo.Simp", "total_ns": 40000,
-                     "elab_ns": 40000, "kernel_ns": 0, "compile_ns": 0, "lint_ns": 0, "errors": 0, "first_error": ""},
-                    {"file": "Demo.lean", "module": "Demo", "key": "module Demo", "total_ns": 5000,
-                     "elab_ns": 5000, "kernel_ns": 0, "compile_ns": 0, "lint_ns": 0, "errors": 0, "first_error": ""}],
+report = {"version": 4, "schema": {"name": "leanprof.elab", "version": 2}, "elab": True, "project": True, "unit": "heartbeats", "exact_ranges": True,
+          "threshold": 1000, "total": 45000,
+          "files": [{"file": F, "module": "Demo.Simp", "key": "module Demo.Simp", "total": 40000,
+                     "elab": 40000, "kernel": 0, "compile": 0, "lint": 0, "errors": 0, "first_error": ""},
+                    {"file": "Demo.lean", "module": "Demo", "key": "module Demo", "total": 5000,
+                     "elab": 5000, "kernel": 0, "compile": 0, "lint": 0, "errors": 0, "first_error": ""}],
           "scopes": [scope("a", 1, 20000), scope("b", 10, 20000)],
           "ranges": [rng(2, 2, 2, 6, 10000), rng(3, 2, 3, 6, 10000), rng(11, 2, 11, 6, 10000)],
           "repeated": [], "constants": []}

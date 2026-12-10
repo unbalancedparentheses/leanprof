@@ -254,19 +254,23 @@ Sampled reports add `"sampled": true`, `exe`, `exit_code`, `runtime`
 (the Lean runtime's self time by category: `category`, `self_ns`) and, for
 the project's own functions, `own_ns` (their self time plus that of code
 outside the project they called directly) and `own_top` (that code's three
-costliest functions: `name`, `ns`). Compile reports from `elab` have
+costliest functions: `name`, `ns`). Compile reports from `elab`
+(`elab.json`, version 4, schema `leanprof.elab` version 2) have
 `"elab": true`, `"project"` (true with `--project`), `"unit": "ns"` or
-`"heartbeats"`, `threshold`, `timing` (`build_ns`, `profile_ns`,
-`report_ns`, `jobs`) and arrays:
+`"heartbeats"`, `total` (the sum of the files' `total`), `threshold`,
+`timing` (`build_ns`, `profile_ns`, `report_ns`, `jobs`) and arrays. Every
+cost below (`total`, `elab`, `kernel`, `compile`, `lint`, `amount`) is in
+`unit`: nanoseconds, or heartbeats with `--heartbeats`. A field named `*_ns`
+is always nanoseconds.
 
 - `scopes`, per line: `name`, `pos`, `key` (`file declaration`, what
-  `compare` matches), `total_ns`, `elab_ns`, `kernel_ns`, `compile_ns`,
-  `lint_ns`, `top` operations (`amount`, `op`) and `unfolded`: the
-  definitions behind the line's work (`name`, `kind`: `unfold`, `whnf`,
-  `instance` or `simp`, `amount`, `count`, `sites`, `where`, `path`);
-- `files`: `file`, `module`, `key` (`module M`), `total_ns`, `elab_ns`,
-  `kernel_ns`, `compile_ns`, `lint_ns`, `wall_ns` (the `lean` process,
-  imports included), `errors`;
+  `compare` matches), `total`, `elab`, `kernel`, `compile`, `lint`, `top`
+  operations (`amount`, `op`) and `unfolded`: the definitions behind the
+  line's work (`name`, `kind`: `unfold`, `whnf`, `instance` or `simp`,
+  `amount`, `count`, `sites`, `where`, `path`);
+- `files`: `file`, `module`, `key` (`module M`), `total`, `elab`, `kernel`,
+  `compile`, `lint`, `wall_ns` (the `lean` process, imports included, in
+  nanoseconds in either unit), `errors`;
 - `tactics`: `pos`, `tactic`, `amount`, `count`;
 - `repeated`: `class`, `op`, `count`, `total`, `first_at`;
 - `constants`: as in `unfolded`, plus `module` and the exact counts
@@ -275,6 +279,13 @@ costliest functions: `name`, `ns`). Compile reports from `elab` have
 
 Compile reports also have `kinds`: self cost per operation kind (`class`,
 `total`), for `leanprof html`.
+
+Version 3 of `elab.json` named the costs `total_ns`, `elab_ns`, `kernel_ns`,
+`compile_ns`, `lint_ns` and the report's total `wall_ns`, even when they
+held heartbeats. leanprof still reads version 3 (every command, the HTML
+report, the MCP server and `#leanprof`), renaming them as it loads; it
+refuses a version below 3, saying to profile again, and a version above 4,
+saying to update leanprof.
 
 ## Build memory report
 

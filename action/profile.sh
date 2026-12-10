@@ -72,7 +72,7 @@ profile_side() {
     local files=() f
     for f in $LP_ELAB_FILES; do [ -f "$f" ] && files+=("$f"); done
     if [ ${#files[@]} = 0 ]; then
-      echo '{"version":3,"elab":true,"unit":"heartbeats","wall_ns":0,"scopes":[],"copies":[]}' > "$out/$side-elab.json"
+      echo '{"version":4,"schema":{"name":"leanprof.elab","version":2},"elab":true,"unit":"heartbeats","total":0,"scopes":[],"copies":[]}' > "$out/$side-elab.json"
     else
       local eflags=()
       [ "$LP_EXPLAIN" = true ] && eflags=(--counts)

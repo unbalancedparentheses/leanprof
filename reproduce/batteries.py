@@ -63,11 +63,12 @@ def profile(lp, label):
 
 
 def files(path):
-    return {x["file"]: x["total_ns"] for x in read_json(path)["files"]}
+    # elab.json version 4 names it `total` (version 3: `total_ns`, in heartbeats too)
+    return {x["file"]: x.get("total", x.get("total_ns")) for x in read_json(path)["files"]}
 
 
 def decls(path):
-    return {s["key"]: s["total_ns"] for s in read_json(path)["scopes"]}
+    return {s["key"]: s.get("total", s.get("total_ns")) for s in read_json(path)["scopes"]}
 
 
 def check(p, chk, who, lp):

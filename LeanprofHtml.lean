@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import Leanprof.Core
+import Leanprof.Contract
 import LeanprofHtml.Assets
 
 /-!
@@ -320,7 +321,7 @@ def htmlCmd (usage : String) (argv : List String) : IO UInt32 := do
   let mut loaded : Array (String × String × Json) := #[]
   for f in files do
     let j ← match Json.parse (← IO.FS.readFile f) with
-      | .ok j => pure j
+      | .ok j => IO.ofExcept (Leanprof.Contract.upgradeReport j |>.mapError (s!"{f}: " ++ ·))
       | .error e => throw <| IO.userError s!"{f}: not JSON ({e})"
     loaded := loaded.push (f, kindOf j, j)
   let mut reports : Array Json := #[]

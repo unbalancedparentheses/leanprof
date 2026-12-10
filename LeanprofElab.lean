@@ -1697,8 +1697,9 @@ def main (argv : List String) : IO UInt32 := do
     -- what `compare` matches on: the declaration, so edits that move lines still compare
     ("key", Json.str (((if c.declared.isEmpty then declName c.name else some c.declared)).map
       (fun d => s!"{(splitPos k).1} {d}") |>.getD (anonKey.getD k k))),
-    ("total_ns", toJson c.total), ("elab_ns", toJson c.elaboration), ("kernel_ns", toJson c.kernel),
-    ("compile_ns", toJson c.compile), ("lint_ns", toJson c.lint),
+    -- in the report's `unit` (nanoseconds or heartbeats)
+    ("total", toJson c.total), ("elab", toJson c.elaboration), ("kernel", toJson c.kernel),
+    ("compile", toJson c.compile), ("lint", toJson c.lint),
     ("top", Json.arr (c.top.map fun (a, op) => Json.mkObj [("amount", toJson a), ("op", Json.str op)])),
     ("unfolded", Json.arr (((lineConsts c).toList.take 5).toArray.map fun (s, kind, x, t) =>
       Json.mkObj (constJson s kind x t))),
@@ -1750,8 +1751,9 @@ def main (argv : List String) : IO UInt32 := do
         (c.diag.get? ctr).map fun n => (ctr, toJson n)))
   let fileJson := (acc.files.qsort (·.1 < ·.1)).map fun (f, c) => Json.mkObj [("file", Json.str f),
     ("module", Json.str c.module), ("key", Json.str s!"module {c.module}"),
-    ("total_ns", toJson c.total), ("elab_ns", toJson c.elaboration), ("kernel_ns", toJson c.kernel),
-    ("compile_ns", toJson c.compile), ("lint_ns", toJson c.lint), ("wall_ns", toJson c.wallNs),
+    -- costs in `unit`; `wall_ns`: the wall-clock time of the file's Lean process, always nanoseconds
+    ("total", toJson c.total), ("elab", toJson c.elaboration), ("kernel", toJson c.kernel),
+    ("compile", toJson c.compile), ("lint", toJson c.lint), ("wall_ns", toJson c.wallNs),
     ("errors", toJson c.errors), ("first_error", Json.str c.firstError),
     ("repeated", topOf (fileReps.getD f #[])),
     ("unfolded", topOf (((fileConsts.getD f {}).toArray.filter (·.2.2.1 > 0)).map fun (s, (kind, x, t, n)) =>
@@ -1765,9 +1767,11 @@ def main (argv : List String) : IO UInt32 := do
       ("globs", toJson o.globs), ("counts", Json.bool o.diagnostics), ("defs", Json.bool o.defs),
       ("threshold", toJson o.thresholdValue), ("driver", Json.bool !le.driver.isEmpty), ("compact", Json.bool o.compact)])
   let report :=
-    (Json.mkObj [("version", toJson (3 : Nat)), ("schema", Leanprof.Contract.schema "elab"), ("provenance", prov),
+    (Json.mkObj [("version", toJson Leanprof.Contract.elabReportVersion),
+      ("schema", Leanprof.Contract.schema "elab" Leanprof.Contract.elabSchemaVersion), ("provenance", prov),
       ("elab", Json.bool true), ("project", Json.bool o.project),
-      ("unit", Json.str (if hb then "heartbeats" else "ns")), ("wall_ns", toJson grand),
+      -- every cost below is in this unit; `total` is their sum over the report
+      ("unit", Json.str (if hb then "heartbeats" else "ns")), ("total", toJson grand),
       ("scopes", Json.arr scopes), ("repeated", Json.arr repeated), ("constants", Json.arr constants),
       ("files", Json.arr fileJson), ("copies", Json.arr #[]),
       -- self cost per operation kind (`leanprof html`'s "operation kinds" table)
@@ -1802,8 +1806,8 @@ def main (argv : List String) : IO UInt32 := do
   let report := match o.maxHeartbeats with
     | some n => report.setObjVal! "budget" (Json.mkObj [("max_heartbeats", toJson n),
         ("over", Json.arr (over.map fun sc => Json.mkObj [("pos", sc.getObjValD "pos"), ("name", sc.getObjValD "name"),
-          ("key", sc.getObjValD "key"), ("total", sc.getObjValD "total_ns"), ("elab", sc.getObjValD "elab_ns"),
-          ("kernel", sc.getObjValD "kernel_ns")]))])
+          ("key", sc.getObjValD "key"), ("total", sc.getObjValD "total"), ("elab", sc.getObjValD "elab"),
+          ("kernel", sc.getObjValD "kernel")]))])
     | none => report
   IO.FS.writeFile o.out report.compress
   if o.why then

@@ -257,7 +257,7 @@ def repeatedAdvice (cls op : String) : String :=
 first. `ranges` and `suggestions` are those inside the declaration. -/
 def findingsOf (hb : Bool) (sc : Json) (ranges suggestions : Array Json) (measures : Array Json := #[])
     (wrappers : Array Json := #[]) : Array Finding := Id.run do
-  let total := jnum sc "total_ns"
+  let total := jnum sc "total"
   if total <= 0 then return #[]
   let amt := fmtAmt hb
   let share (x : Float) := pct x total
@@ -355,14 +355,14 @@ def findingsOf (hb : Bool) (sc : Json) (ranges suggestions : Array Json) (measur
         (if whnfs.isEmpty then #[] else
           #["`whnf` reduced, while evaluating it: " ++ ", ".intercalate (whnfs.toList.map fun f =>
             s!"{f.subject} {amt f.amount}")]) ++
-        (if jnum sc "kernel_ns" ≥ total * 0.1 then
-          #[s!"the kernel took {amt (jnum sc "kernel_ns")} ({share (jnum sc "kernel_ns")}) checking the result"] else #[])
+        (if jnum sc "kernel" ≥ total * 0.1 then
+          #[s!"the kernel took {amt (jnum sc "kernel")} ({share (jnum sc "kernel")}) checking the result"] else #[])
       suggestion := "`decide` evaluates the proposition in the elaborator, then the kernel checks it again: " ++
         "`decide +kernel` leaves the evaluation to the kernel alone. For an equation between closed terms, " ++
         "`rfl` (by kernel evaluation, with fast `Nat` arithmetic) may be cheaper. `native_decide` is not a fix: " ++
         "it trusts the compiler (the axiom `Lean.ofReduceBool`), and `leanprof experiment`'s guard rejects it" }
   -- the kernel
-  let kernel := jnum sc "kernel_ns"
+  let kernel := jnum sc "kernel"
   if kernel ≥ total * 0.3 && !out.any (·.cause == "decide") then
     let kernelUnfolds := ((jarr sc "counts").filter (jstr · "counter" == "kernel")).qsort fun a b => jnum a "count" > jnum b "count"
     let top := (kernelUnfolds.toList.take 3).map fun c => s!"`{jstr c "name"}` {groupDigits (jnum c "count").toUInt64.toNat}×"
@@ -516,8 +516,8 @@ def analyze (r : Json) (top : Nat := 10) : Array (Json × Array Finding) := Id.r
     wrappers.filter fun w =>
       let (wf, wl) := splitPos (jstr w "pos")
       wf == f && wl ≤ l && l ≤ max wl (jnum w "end_line").toUInt64.toNat
-  let sorted := scopes.qsort fun a b => jnum a "total_ns" > jnum b "total_ns" ||
-    (jnum a "total_ns" == jnum b "total_ns" && jstr a "pos" < jstr b "pos")
+  let sorted := scopes.qsort fun a b => jnum a "total" > jnum b "total" ||
+    (jnum a "total" == jnum b "total" && jstr a "pos" < jstr b "pos")
   return (sorted.toList.take top).toArray.map fun sc =>
     let pos := jstr sc "pos"
     (sc, findingsOf hb sc (rangesOf.getD pos #[]) (suggOf.getD pos #[]) (measOf.getD pos #[]) (wrappersOf pos))
@@ -527,10 +527,10 @@ def whyJson (r : Json) (top : Nat := 10) : Json :=
   Json.mkObj [("unit", Json.str (jstr r "unit")),
     ("note", Json.str "observed: measured in this profile; suggestion: what to try (basis `mechanical`: Lean computed the edit, `leanprof fix --elab` checks it; `hypothesis`: unchecked)"),
     ("declarations", Json.arr ((analyze r top).map fun (sc, fs) =>
-      let total := jnum sc "total_ns"
+      let total := jnum sc "total"
       Json.mkObj [("pos", Json.str (jstr sc "pos")), ("name", Json.str (jstr sc "name")),
-        ("key", Json.str (jstr sc "key")), ("total", toJson total), ("elab", toJson (jnum sc "elab_ns")),
-        ("kernel", toJson (jnum sc "kernel_ns")), ("unit_label", Json.str (if hb then "heartbeats" else "ns")),
+        ("key", Json.str (jstr sc "key")), ("total", toJson total), ("elab", toJson (jnum sc "elab")),
+        ("kernel", toJson (jnum sc "kernel")), ("unit_label", Json.str (if hb then "heartbeats" else "ns")),
         ("findings", Json.arr (fs.map (·.toJson total)))]))]
 
 /-- A declaration that cost less than this share of the costliest one is not explained
@@ -548,15 +548,15 @@ def text (r : Json) (top : Nat := 10) : String := Id.run do
   let mut k := 0
   let mut any := false
   -- declarations too cheap next to the costliest to be worth reading: one line for all
-  let first := ((decls[0]?.map fun (sc, _) => jnum sc "total_ns")).getD 0
-  let minor := decls.filter fun (sc, _) => jnum sc "total_ns" < first * minorShare
+  let first := ((decls[0]?.map fun (sc, _) => jnum sc "total")).getD 0
+  let minor := decls.filter fun (sc, _) => jnum sc "total" < first * minorShare
   for (sc, fs) in decls do
-    let total := jnum sc "total_ns"
+    let total := jnum sc "total"
     if total < first * minorShare then continue
     k := k + 1
-    let parts := (if jnum sc "kernel_ns" > 0 then s!", kernel {amt (jnum sc "kernel_ns")}" else "")
+    let parts := (if jnum sc "kernel" > 0 then s!", kernel {amt (jnum sc "kernel")}" else "")
     out := out ++ s!"\n  {k}. {amt total}  {jstr sc "pos"}  {String.ofList ((jstr sc "name").toList.take 60)}\n" ++
-      s!"     elaboration {amt (jnum sc "elab_ns")}{parts}\n"
+      s!"     elaboration {amt (jnum sc "elab")}{parts}\n"
     if fs.isEmpty then
       out := out ++ "     no cause stands out in this profile: its cost is spread over many steps\n"
       continue
@@ -569,7 +569,7 @@ def text (r : Json) (top : Nat := 10) : String := Id.run do
       let sg := s!"{f.suggestion}{if f.basis == "mechanical" then " [mechanical]" else ""}"
       out := out ++ "       suggested  " ++ ((wrap s!"{ind}{sg}" ind).drop ind.length).toString ++ "\n"
   if !minor.isEmpty then
-    let most := minor.foldl (fun m (sc, _) => max m (jnum sc "total_ns")) 0
+    let most := minor.foldl (fun m (sc, _) => max m (jnum sc "total")) 0
     out := out ++ s!"\n  ({minor.size} more {if minor.size == 1 then "declaration" else "declarations"} among the costliest, " ++
       s!"each under {(minorShare * 100).toUInt64}% of the first (at most {amt most}): left out; `leanprof explain --elab --json` lists them)\n"
   if !any && !(jarr r "simp_suggestions").isEmpty then
@@ -586,8 +586,8 @@ def text (r : Json) (top : Nat := 10) : String := Id.run do
 heartbeats), costliest first. -/
 def overBudget (r : Json) (n : Nat) : Array Json :=
   let limit := n.toFloat * 1000
-  ((jarr r "scopes").filter fun sc => jnum sc "total_ns" > limit).qsort fun a b =>
-    jnum a "total_ns" > jnum b "total_ns" || (jnum a "total_ns" == jnum b "total_ns" && jstr a "pos" < jstr b "pos")
+  ((jarr r "scopes").filter fun sc => jnum sc "total" > limit).qsort fun a b =>
+    jnum a "total" > jnum b "total" || (jnum a "total" == jnum b "total" && jstr a "pos" < jstr b "pos")
 
 def budgetText (r : Json) (n : Nat) : String := Id.run do
   let over := overBudget r n
@@ -597,8 +597,8 @@ def budgetText (r : Json) (n : Nat) : String := Id.run do
   let mut out := s!"\n  heartbeat budget: {over.size} {if over.size == 1 then "declaration" else "declarations"} above " ++
     s!"{groupDigits n} (maxHeartbeats' unit: 1,000 heartbeats; elab / kernel / compiler / lint)\n"
   for sc in over do
-    out := out ++ s!"  {amt (jnum sc "total_ns")}  {amt (jnum sc "elab_ns")} / {amt (jnum sc "kernel_ns")} / " ++
-      s!"{amt (jnum sc "compile_ns")} / {amt (jnum sc "lint_ns")}  {jstr sc "pos"}  " ++
+    out := out ++ s!"  {amt (jnum sc "total")}  {amt (jnum sc "elab")} / {amt (jnum sc "kernel")} / " ++
+      s!"{amt (jnum sc "compile")} / {amt (jnum sc "lint")}  {jstr sc "pos"}  " ++
       s!"{String.ofList ((jstr sc "name").toList.take 60)}\n"
   return out
 

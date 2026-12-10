@@ -78,9 +78,9 @@ def loadElab (j : Json) : ElabInfo := Id.run do
     let k := scopeKey s
     let mut d := decls.getD k {}
     if d.pos.isEmpty then d := { d with pos := jstr s "pos" }
-    d := { d with total := d.total + jnum s "total_ns",
-                  parts := #[d.parts[0]! + jnum s "elab_ns", d.parts[1]! + jnum s "kernel_ns",
-                             d.parts[2]! + jnum s "compile_ns", d.parts[3]! + jnum s "lint_ns"] }
+    d := { d with total := d.total + jnum s "total",
+                  parts := #[d.parts[0]! + jnum s "elab", d.parts[1]! + jnum s "kernel",
+                             d.parts[2]! + jnum s "compile", d.parts[3]! + jnum s "lint"] }
     if (s.getObjVal? "causes").toOption.isSome then d := { d with recorded := true }
     let cs := jarr s "causes"
     if cs.size ≥ causeLimit then d := { d with causesCut := true }

@@ -1039,24 +1039,26 @@ def str (j : Json) (k : String) : String :=
   (j.getObjVal? k >>= Json.getStr?).toOption.getD ""
 
 def loadReport (path : String) : IO Report := do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
+  let j ← Leanprof.Contract.readReport path
   let exact := str j "unit" == "heartbeats"
   let isElab := (j.getObjVal? "elab" >>= Json.getBool?).toOption.getD false
+  -- an elab report's costs are in its `unit` (`total`), a run's in nanoseconds (`total_ns`)
+  let tk := if isElab then "total" else "total_ns"
   let sc := (j.getObjVal? "self_check").toOption.getD Json.null
-  let mut r : Report := { exact, isElab, total := num j "wall_ns", selfCheck := str sc "warning" }
+  let mut r : Report := { exact, isElab, total := if isElab then num j "total" else num j "wall_ns", selfCheck := str sc "warning" }
   for s in (j.getObjVal? "scopes" >>= Json.getArr?).toOption.getD #[] do
     let key := if (str s "key").isEmpty then s!"{str s "name"} {str s "pos"}" else str s "key"
     -- a declaration's elaboration, kernel and compiler lines share its key
     let (t, c) := r.scopes.getD key (0, 0)
-    r := { r with scopes := r.scopes.insert key (t + num s "total_ns", c + (num s "calls").toUInt64.toNat),
-                  named := r.named.insert (str s "name") (r.named.getD (str s "name") 0 + num s "total_ns") }
+    r := { r with scopes := r.scopes.insert key (t + num s tk, c + (num s "calls").toUInt64.toNat),
+                  named := r.named.insert (str s "name") (r.named.getD (str s "name") 0 + num s tk) }
     let small := ((s.getObjVal? "too_small" >>= Json.getArr?).toOption.getD #[]).filterMap (·.getStr?.toOption)
     if !small.isEmpty then r := { r with tooSmall := r.tooSmall.insert key small }
     if small.contains "total_ns" then r := { r with smallNamed := r.smallNamed.push (str s "name") }
   -- project reports (`elab --project`): each module's total, as `module M`
   if (j.getObjVal? "project" >>= Json.getBool?).toOption.getD false then
     for f in (j.getObjVal? "files" >>= Json.getArr?).toOption.getD #[] do
-      r := { r with scopes := r.scopes.insert (str f "key") (num f "total_ns", 0) }
+      r := { r with scopes := r.scopes.insert (str f "key") (num f tk, 0) }
   for c in (j.getObjVal? "copies" >>= Json.getArr?).toOption.getD #[] do
     let n := (num c "shared").toUInt64.toNat + (num c "multi_threaded").toUInt64.toNat
     if n > 0 then
@@ -1249,7 +1251,7 @@ def compare (argv : List String) : IO UInt32 := do
   let findings ← loadFindings explainPath
   -- reports of another Lean version or platform are not of the same code: said first
   let (provCheck, refusals, provWarnings) := Leanprof.Contract.provenanceCheck
-    (← IO.ofExcept (Json.parse (← IO.FS.readFile basePath))) (← IO.ofExcept (Json.parse (← IO.FS.readFile newPath)))
+    (← Leanprof.Contract.readReport basePath) (← Leanprof.Contract.readReport newPath)
   for w in refusals ++ provWarnings do
     say s!"warning: {w}{if refusals.contains w then " (the reports may not be comparable)" else ""}"
     notes.modify (·.push w)
@@ -1297,8 +1299,8 @@ def compare (argv : List String) : IO UInt32 := do
   if base.isElab && new.isElab && base.total > 0 then
     say s!"total: {amt base.total} -> {amt new.total} ({fmt2 ((new.total - base.total) / base.total * 100)}%)"
   if base.exact && new.exact && !slowerDecls.isEmpty then
-    let bj ← IO.ofExcept (Json.parse (← IO.FS.readFile basePath))
-    let nj ← IO.ofExcept (Json.parse (← IO.FS.readFile newPath))
+    let bj ← Leanprof.Contract.readReport basePath
+    let nj ← Leanprof.Contract.readReport newPath
     say "why (what changed inside each declaration that got more expensive; counts are exact, heartbeats nearly so)"
     for e in explainElab bj nj slowerDecls do
       for l in whyText e 8 do say l
@@ -1793,11 +1795,12 @@ def sibling (report : String) (suffix : String) : String :=
 or it has errors. -/
 def sinceLast (report : String) (keepBase : Bool) : IO Unit := do
   unless ← (report : System.FilePath).pathExists do return
-  let nj ← IO.ofExcept (Json.parse (← IO.FS.readFile report))
+  let nj ← Leanprof.Contract.readReport report
   let base := sibling report "base"
   let delta := sibling report "delta"
+  -- a base this leanprof cannot read (another version) is replaced, as if there were none
   let bj? ← if ← (base : System.FilePath).pathExists then
-      pure ((Json.parse (← IO.FS.readFile base)).toOption) else pure none
+      (try pure (some (← Leanprof.Contract.readReport base)) catch _ => pure none) else pure none
   let d := match bj? with
     | some bj => Leanprof.Delta.compute bj nj
     | none => Leanprof.Delta.first nj
@@ -2471,14 +2474,16 @@ def fnName (j : Json) : String :=
   if f.startsWith "0x" then "(no symbol)" else f
 
 def loadMdReport (path : String) : IO MdReport := do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
+  let j ← Leanprof.Contract.readReport path
   let isElab := (j.getObjVal? "elab" >>= Json.getBool?).toOption.getD false
   let add (m : Std.HashMap String Float) (k : String) (v : Float) := m.insert k (m.getD k 0 + v)
-  let mut r : MdReport := { isElab, heartbeats := str j "unit" == "heartbeats", wall := num j "wall_ns" }
+  -- an elab report's total is in its `unit`, a run's wall time in nanoseconds
+  let wall := if isElab then num j "total" else num j "wall_ns"
+  let mut r : MdReport := { isElab, heartbeats := str j "unit" == "heartbeats", wall }
   for s in getArr j "scopes" do
     if isElab then
       let key := if (str s "key").isEmpty then s!"{str s "name"} {str s "pos"}" else str s "key"
-      r := { r with compile := add r.compile key (num s "total_ns") }
+      r := { r with compile := add r.compile key (num s "total") }
     else
       r := { r with calls := add r.calls (str s "name") (num s "calls"),
                     time := add r.time (str s "name") (num s "total_ns") }
@@ -2642,8 +2647,8 @@ def reportMd (argv : List String) : IO UInt32 := do
     unless b.heartbeats && h.heartbeats do
       throw <| IO.userError "--max-heartbeats needs elab reports in heartbeats (`leanprof elab --heartbeats`)"
     let i := if run.isSome then 2 else 0
-    let bj ← IO.ofExcept (Json.parse (← IO.FS.readFile o.files[i]!))
-    let nj ← IO.ofExcept (Json.parse (← IO.FS.readFile o.files[i + 1]!))
+    let bj ← Leanprof.Contract.readReport o.files[i]!
+    let nj ← Leanprof.Contract.readReport o.files[i + 1]!
     budget := some (n, Leanprof.ElabWhy.overBudget bj n, Leanprof.ElabWhy.overBudget nj n)
   let overBudget := match budget with | some (_, _, h) => !h.isEmpty | none => false
   let mut out : Array String := #[]
@@ -2678,8 +2683,8 @@ def reportMd (argv : List String) : IO UInt32 := do
       out := out.push "|---|---|---:|---|---|"
       for sc in ho.toList.take o.top do
         let isNew := !baseKeys.contains (str sc "key")
-        out := out.push (s!"| {mdCode (shorten (str sc "name") 60)} | {mdCode (str sc "pos")} | {fmtHeartbeats (num sc "total_ns")} | " ++
-          s!"{fmtHeartbeats (num sc "elab_ns")} / {fmtHeartbeats (num sc "kernel_ns")} | {if isNew then "new above the budget" else ""} |")
+        out := out.push (s!"| {mdCode (shorten (str sc "name") 60)} | {mdCode (str sc "pos")} | {fmtHeartbeats (num sc "total")} | " ++
+          s!"{fmtHeartbeats (num sc "elab")} / {fmtHeartbeats (num sc "kernel")} | {if isNew then "new above the budget" else ""} |")
       if ho.size > o.top then out := out.push s!"\n… and {ho.size - o.top} more (`leanprof elab --max-heartbeats {n}` lists all)"
       out := out.push ""
       out := out.push "</details>"
@@ -2721,8 +2726,8 @@ def reportMd (argv : List String) : IO UInt32 := do
   if let some m := metrics.find? (·.id == "heartbeats") then
     if !m.bad.isEmpty then
       let i := if run.isSome then 2 else 0
-      let bj ← IO.ofExcept (Json.parse (← IO.FS.readFile o.files[i]!))
-      let nj ← IO.ofExcept (Json.parse (← IO.FS.readFile o.files[i + 1]!))
+      let bj ← Leanprof.Contract.readReport o.files[i]!
+      let nj ← Leanprof.Contract.readReport o.files[i + 1]!
       for e in explainElab bj nj ((m.bad.toList.take o.top).toArray.map (·.1)) do
         why := why.push (whyMd e)
   if let some m := metrics.find? (·.id == "copies") then
@@ -3197,21 +3202,23 @@ def statFindings (exe : String) (args : Array String) : IO (Array String × Arra
 
 /-- Findings of a compile-time report: the costliest declarations. -/
 def elabFindings : IO (Array String × Array (String × String)) := do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile ((".lake" : FilePath) / "leanprof" / "elab.json")))
-  let total := (getArr j "files").foldl (fun s f => s + num f "total_ns") 0
-  let decls := (getArr j "scopes").qsort (num · "total_ns" > num · "total_ns")
+  let j ← Leanprof.Contract.readReport ((".lake" : FilePath) / "leanprof" / "elab.json")
+  let fmtAmt (x : Float) : String :=
+    if str j "unit" == "heartbeats" then s!"{fmtHeartbeats x} heartbeats" else fmtTime x
+  let total := (getArr j "files").foldl (fun s f => s + num f "total") 0
+  let decls := (getArr j "scopes").qsort (num · "total" > num · "total")
   let mut findings : Array String := #[]
   for d in decls.toList.take 3 do
-    let x := num d "total_ns"
+    let x := num d "total"
     if x <= 0 then continue
-    let phases := [("elaboration", num d "elab_ns"), ("kernel", num d "kernel_ns"),
-      ("compiler", num d "compile_ns"), ("linters", num d "lint_ns")]
+    let phases := [("elaboration", num d "elab"), ("kernel", num d "kernel"),
+      ("compiler", num d "compile"), ("linters", num d "lint")]
     let (ph, px) := phases.foldl (fun b p => if p.2 > b.2 then p else b) ("", 0)
     let name := str d "name"
     let name := if name.length > 60 then (name.take 60).toString ++ "…" else name
-    findings := findings.push (s!"{fmtTime x}{if total > 0 then s!" ({fmt2 (x / total * 100)}%)" else ""} in {name} " ++
+    findings := findings.push (s!"{fmtAmt x}{if total > 0 then s!" ({fmt2 (x / total * 100)}%)" else ""} in {name} " ++
       s!"({str d "pos"}), {fmt2 (if x > 0 then px / x * 100 else 0)}% {ph}")
-  let slowest := (getArr j "files").qsort (num · "total_ns" > num · "total_ns")
+  let slowest := (getArr j "files").qsort (num · "total" > num · "total")
   let file := (slowest[0]?.map (str · "file")).getD "FILE.lean"
   return (findings, #[
     (s!"leanprof elab --heartbeats {shellQuote file}", "exact (heartbeats, nearly the same on every run) for the slowest file"),

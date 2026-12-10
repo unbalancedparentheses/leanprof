@@ -368,7 +368,7 @@ jobs:
           d = json.load(open('proj2.json'))
           for f in d['files']:
               if f['module'] == 'Leanprof.Editor':
-                  f['total_ns'] *= 1.5
+                  f['total'] *= 1.5
           json.dump(d, open('proj3.json', 'w'))
           PY
           if lake exe leanprof compare proj1.json proj3.json; then echo "expected a regression"; exit 1; fi

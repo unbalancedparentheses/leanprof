@@ -39,6 +39,20 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   caller's flag no longer includes the callee's); the MCP `static_copies`
   tool and the editor hints show `inherited`. `Tests/StaticCopies.lean`
   checks two callers of one copying function.
+- `elab --heartbeats` wrote heartbeats into fields named `total_ns`,
+  `elab_ns`, `kernel_ns`, `compile_ns`, `lint_ns` and `wall_ns` (#7).
+  `elab.json` is now version 4 (schema `leanprof.elab` version 2): the
+  costs are `total`, `elab`, `kernel`, `compile` and `lint`, in the
+  report's `unit`, and the report's total is `total`; the one field left
+  with `_ns`, each file's `wall_ns`, is nanoseconds in either unit. Readers
+  of version 3 keep working: every command, the HTML report, the MCP server
+  and `#leanprof` rename its fields as they load it
+  (`Contract.upgradeReport`); a version below 3 is refused with "profile
+  again", one above 4 with "update leanprof". Scripts reading `elab.json`
+  must read `total` (and the other new names) instead. `Tests/Elab.lean`
+  checks the renaming and the refusals; the regress golden check
+  (`scripts/regress-check.py`) still renders its version-3 fixtures
+  unchanged.
 
 ### `elab --why`: unfold your own wrapper first
 

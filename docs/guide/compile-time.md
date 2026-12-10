@@ -373,7 +373,11 @@ can fail only when profiled (that file's `pseudofunctor` does); `elab`
 prints each file's first error and says when it is a heartbeat limit.
 
 Each file's `wall_ns` in `elab.json` is the wall time of its driver (or
-`lean`) process, imports included.
+`lean`) process, imports included, in nanoseconds whatever the unit. The
+costs (`total`, `elab`, `kernel`, `compile`, `lint`) are in the report's
+`unit`: nanoseconds, or heartbeats with `--heartbeats` (version 3 of
+`elab.json` put heartbeats in fields named `*_ns`; leanprof reads such files
+under the new names, see the [reference](reference.md)).
 
 ## Heartbeats: exact compile cost
 

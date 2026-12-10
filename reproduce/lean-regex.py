@@ -99,7 +99,8 @@ if not (a.no_elab or a.exact_only):
     def elab(lp):
         sh([lp, "elab", "--heartbeats", *files], cwd=rx)
         e = read_json(os.path.join(rx, ".lake", "leanprof", "elab.json"))
-        sc = {s["pos"]: s["total_ns"] for s in e["scopes"]}
+        # elab.json version 4 names it `total` (version 3: `total_ns`, in heartbeats too)
+        sc = {s["pos"]: s.get("total", s.get("total_ns")) for s in e["scopes"]}
         # later versions print names in full (Regex.NFA.Compile.ProofData.nfa')
         rep = {(r["class"], r["op"].replace("Regex.NFA.Compile.ProofData.", "")): (r["count"], r["total"])
                for r in e["repeated"]}

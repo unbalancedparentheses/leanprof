@@ -132,7 +132,7 @@ def elabDelta (t : Thresholds) (bj nj : Json) : Json := Id.run do
         ("regression", Json.bool false)])
     | none, none => pure ()
   return Json.mkObj [("decls", Json.arr ((rows.qsort fun a b => a.1 > b.1).map (·.2))),
-    ("total", Json.mkObj [("base", toJson (jnum bj "wall_ns")), ("new", toJson (jnum nj "wall_ns"))]),
+    ("total", Json.mkObj [("base", toJson (jnum bj "total")), ("new", toJson (jnum nj "total"))]),
     ("errors", toJson (errors nj)),
     ("threshold", toJson ni.threshold)]
 
