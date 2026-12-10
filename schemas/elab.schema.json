@@ -110,6 +110,14 @@
           "counts_missing": {
             "type": "string",
             "description": "why this file has no counts although `--counts` was given (\"\" otherwise)"
+          },
+          "sequential": {
+            "type": "boolean",
+            "description": "times: this file's declarations were elaborated one at a time (false with heartbeats, and when the file turned `Elab.async` back on: see `times_missing`)"
+          },
+          "times_missing": {
+            "type": "string",
+            "description": "why this file's declarations were elaborated in parallel in a time profile, so none of them is in `scopes`, `ranges` or `tactics` (\"\" otherwise)"
           }
         },
         "required": [
@@ -283,7 +291,29 @@
     },
     "sequential": {
       "type": "boolean",
-      "description": "declarations elaborated one at a time (`Elab.async` off), so each time is the declaration's own work: true when `unit` is `ns`. Heartbeats keep Lean's parallel elaboration (false)"
+      "description": "every file's declarations were elaborated one at a time (`Elab.async` off), so each time is the declaration's own work. False with heartbeats (Lean's parallel elaboration), and when a file elaborated in parallel all the same (`times_missing`)"
+    },
+    "times_missing": {
+      "type": "array",
+      "description": "times: files whose declarations were elaborated in parallel all the same (the file turned `Elab.async` back on): each reason once, with its files. None of their declarations is reported",
+      "items": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "reason",
+          "files"
+        ]
+      }
     },
     "timing": {
       "type": "object",

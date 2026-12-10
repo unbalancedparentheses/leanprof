@@ -184,16 +184,22 @@ def instrument (ranges : Ranges) (env : Environment) : Environment :=
   macroAttribute.ext.modifyState env fun s =>
     { s with table := s.table.fold (init := {}) fun t k es => t.insert k (es.map fun e => { e with value := wrapMacro e.value }) }
 
+/-- Set (not a registered option) in the commands `#guard_msgs` checks, which run without
+`diagnostics` on purpose (`quietGuardMsgs`). -/
+def guardedOpt : Name := `leanprof.guarded
+
 /-- `#guard_msgs` with the command it checks run without `diagnostics` (`--counts`): Lean's
 counters are messages of that command, which `#guard_msgs` compares with the expected ones,
 so every `#guard_msgs` would fail and the file would be profiled again without counts. The
 commands it checks are tests; their counts are not reported. -/
 def quietGuardMsgs (env : Environment) : Environment :=
+  let quiet (sc : Command.Scope) : Command.Scope :=
+    { sc with opts := (sc.opts.setBool `diagnostics false).setBool guardedOpt true }
   Command.commandElabAttribute.ext.modifyState env fun s =>
     { s with table := s.table.fold (init := {}) fun t k es =>
         t.insert k (if k != `Lean.guardMsgsCmd then es else es.map fun e =>
           { e with value := fun stx =>
-              Command.withScope (fun sc => { sc with opts := sc.opts.setBool `diagnostics false }) (e.value stx) }) }
+              Command.withScope quiet (e.value stx) }) }
 
 /-! ## Printing traces as `lean --json` does -/
 
@@ -492,6 +498,95 @@ partial def emitWrappers (inputCtx : Parser.InputContext) (env : Environment) (o
           ("data", Json.str ("leanprof-wrapper " ++ (Json.mkObj [("name", Json.str n.toString),
             ("written", Json.str w.toString), ("reaches", Json.arr (r.map (Json.str ·.toString)))]).compress))]).compress
 
+/-! ## Options the file cannot change
+
+A file's `set_option` wins over the options a process starts with: `set_option diagnostics
+false` would leave a `--counts` profile without counters (issue #4), `set_option Elab.async
+true` would elaborate a time profile's declarations in parallel again, each time then
+including the wait for a worker thread (issue #5). The driver keeps the options a profile
+needs whatever the file sets: after a `set_option` command (also the one `set_option ... in`
+expands to) they are set again, and a term's or tactic's `set_option ... in` of one of them
+is checked and then ignored. Each command's options are checked afterwards all the same, in
+case other code changed them (`overriddenOptions`). -/
+
+/-- `--counts` with the counters on (not `--compact`, which drops them, nor `--no-defs`). -/
+def Args.counting (a : Args) : Bool := !a.compact && a.defs && a.counts
+
+/-- `opts` with the options the profile needs: with `--counts`, Lean's counters for every
+command and no warning turned into an error (the counters are extra messages: a warning
+they bring out must not make the file be profiled again without them); with
+`--sequential`, one declaration at a time. -/
+def Args.force (a : Args) (opts : Options) : Options := Id.run do
+  let mut opts := opts
+  if a.counting then
+    opts := opts.setBool `diagnostics true |>.set `diagnostics.threshold (0 : Nat) |>.setBool `warningAsError false
+  if a.sequential then opts := Elab.async.set opts false
+  return opts
+
+/-- The options `Args.force` sets. -/
+def Args.forced (a : Args) : Array Name :=
+  (if a.counting then #[`diagnostics, `diagnostics.threshold, `warningAsError] else #[]) ++
+  (if a.sequential then #[`Elab.async] else #[])
+
+/-- The options of `forced` whose value in `opts` is not the one the profile needs. -/
+def Args.overridden (a : Args) (opts : Options) : Array Name :=
+  a.forced.filter fun k => match k with
+    | `diagnostics => !opts.getBool `diagnostics
+    | `diagnostics.threshold => opts.get `diagnostics.threshold (100 : Nat) != 0
+    | `warningAsError => opts.getBool `warningAsError
+    | _ => Elab.async.get opts
+
+/-- Where the file changed an option `a` forces, other than with `set_option`: (option,
+line, column) of the first command after which it had another value (`keepForced`). -/
+abbrev Overridden := IO.Ref (Array (Name × Nat × Nat))
+
+/-- The environment with the `set_option` command, term and tactic unable to change the
+options `a` forces (see above), and every command checked afterwards: an option it left
+with another value is recorded in `over`, once. -/
+def keepForced (a : Args) (fm : FileMap) (over : Overridden) (env : Environment) : Environment :=
+  if a.forced.isEmpty then env else
+  let forcedIn (stx : Syntax) : Bool := a.forced.contains stx[1].getId.eraseMacroScopes
+  let check (stx : Syntax) : Command.CommandElabM Unit := do
+    let opts ← getOptions
+    -- the commands `#guard_msgs` checks run without the counters on purpose
+    let guarded := opts.getBool guardedOpt
+    for k in a.overridden opts do
+      if guarded && k != `Elab.async then continue
+      if (← over.get).any (·.1 == k) then continue
+      let p := fm.toPosition ((stx.getPos?).getD 0)
+      over.modify (·.push (k, p.line, p.column))
+  let env := Command.commandElabAttribute.ext.modifyState env fun s =>
+    { s with table := s.table.fold (init := {}) fun t k es =>
+        t.insert k (es.map fun e =>
+          { e with value := fun stx => do
+              e.value stx
+              if k == ``Lean.Parser.Command.«set_option» then
+                Command.modifyScope fun sc => { sc with opts := a.force sc.opts }
+              check stx }) }
+  let env := Term.termElabAttribute.ext.modifyState env fun s =>
+    { s with table := s.table.fold (init := {}) fun t k es =>
+        t.insert k (if k != ``Lean.Parser.Term.«set_option» then es else es.map fun e =>
+          { e with value := fun stx expectedType? => do
+              unless forcedIn stx do return ← e.value stx expectedType?
+              -- the file's value is still checked
+              discard <| Elab.elabSetOption stx[1] stx[3]
+              Lean.Elab.withSaveInfoContext <| Lean.Elab.Term.elabTerm stx[5] expectedType? }) }
+  Tactic.tacticElabAttribute.ext.modifyState env fun s =>
+    { s with table := s.table.fold (init := {}) fun t k es =>
+        t.insert k (if k != ``Lean.Parser.Tactic.«set_option» then es else es.map fun e =>
+          { e with value := fun stx => do
+              unless forcedIn stx do return ← e.value stx
+              discard <| Elab.elabSetOption stx[1] stx[3]
+              Term.withNarrowedArgTacticReuse (argIdx := 5) Tactic.evalTactic stx }) }
+
+/-- After the file: each option of `over` as `leanprof-overridden NAME` at the command,
+which `leanprof elab` reads: that file's counts, or times, are not what the profile says. -/
+def reportOverridden (over : Overridden) : IO Unit := do
+  for (k, line, column) in ← over.get do
+    IO.println (Json.mkObj [("severity", "information"),
+      ("pos", Json.mkObj [("line", line), ("column", column)]),
+      ("data", Json.str s!"leanprof-overridden {k}")]).compress
+
 def run (a : Args) : IO UInt32 := do
   initSearchPath (← findSysroot)
   unsafe enableInitializersExecution
@@ -517,14 +612,10 @@ def run (a : Args) : IO UInt32 := do
   -- per call by `wrapTactic`)
   if a.why then opts := opts.setBool `showInferredTerminationBy true
   if let some s := setup? then opts := opts.mergeBy (fun _ _ v => v) s.options.toOptions
-  -- `--counts`: Lean's counters, set after the package's options so that they win. They are
-  -- extra messages, so a warning they bring out (or any other) must not become an error with
-  -- the package's `warningAsError`: an error would make `leanprof elab` profile the file
-  -- again without them (issue #4)
-  let counting := !a.compact && a.defs && a.counts
-  if counting then
-    opts := opts.setBool `diagnostics true |>.set `diagnostics.threshold (0 : Nat) |>.setBool `warningAsError false
-  opts := if a.sequential then Elab.async.set opts false else Elab.async.setIfNotSet opts true
+  -- what the profile needs (`Args.force`), set after the package's options so that they win,
+  -- and kept whatever the file sets (`keepForced`)
+  opts := a.force opts
+  unless a.sequential do opts := Elab.async.setIfNotSet opts true
   opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts true
   if let some s := setup? then s.dynlibs.forM Lean.loadDynlib
   let (header, parserState, msgs) ← Parser.parseHeader inputCtx
@@ -538,8 +629,9 @@ def run (a : Args) : IO UInt32 := do
   if a.compact then opts' := opts'.setBool compactOpt true
   if a.why then opts' := opts'.setBool whyOpt true
   let ranges : Ranges ← IO.mkRef #[]
+  let over : Overridden ← IO.mkRef #[]
   let env := instrument ranges env
-  let cmdState := Command.mkState (if counting then quietGuardMsgs env else env) {} opts'
+  let cmdState := Command.mkState (keepForced a inputCtx.fileMap over (if a.counting then quietGuardMsgs env else env)) {} opts'
   let cmdState := { cmdState with infoState.enabled := true }
   let first ← Language.Lean.processCommands inputCtx parserState cmdState
   let c : Ctx := { fm := inputCtx.fileMap, src := input, hb := a.heartbeats, fullNames := a.defs, compact := a.compact,
@@ -558,6 +650,7 @@ def run (a : Args) : IO UInt32 := do
   -- the kernel's work on the last declarations
   let finalEnv := (lastCmd first.get).elabSnap.resultSnap.get.cmdState.env
   let _ ← IO.wait finalEnv.checked
+  reportOverridden over
   if a.why then emitWrappers inputCtx finalEnv opts' mainModule.getRoot parserState
   -- `--why`: the whole range of each `simp` (its suggestion's message covers its first word)
   for (s, e, kind) in ← ranges.get do

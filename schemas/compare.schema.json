@@ -28,6 +28,13 @@
         "elab"
       ]
     },
+    "comparable": {
+      "type": "boolean",
+      "description": "false when two elab reports were measured differently (heartbeats and time, or times made with Lean's parallel elaboration and one declaration at a time): nothing is compared, `reason` says why, and the exit code is 2"
+    },
+    "reason": {
+      "type": "string"
+    },
     "unit": {
       "enum": [
         "ns",

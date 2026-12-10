@@ -146,5 +146,22 @@ def run (check' : String → Bool → String → StateT Nat IO Unit) : StateT Na
     ((jarr (Leanprof.Delta.compute (timed 25000000) (timed 30000000)) "decls").size == 1)
   check "delta: the time thresholds can be raised"
     (jarr (Leanprof.Delta.compute (timed 25000000) (timed 30000000) { pct := 50 }) "decls").isEmpty
+  -- how each was measured (issue #5): a time profile made with Lean's parallel elaboration (every
+  -- one before `sequential` was recorded) is several times one made a declaration at a time
+  let seq (j : Json) : Json := j.setObjVal! "sequential" true
+  let d := Leanprof.Delta.compute (timed 4190000000) (seq (timed 1320000000))
+  check' "delta: a parallel time profile is not compared with a sequential one, and says why"
+    ((d.getObjValAs? Bool "comparable").toOption == some false && (jarr d "decls").isEmpty &&
+      has (jstr d "reason") "time, declarations in parallel vs time, one declaration at a time" &&
+      (Leanprof.Delta.summary d).any (has · "measured differently")) d.compress
+  check' "delta: each side's measurement is recorded"
+    (((d.getObjVal? "measured").toOption.map fun m => (jstr m "base", jstr m "new")) ==
+      some ("time, declarations in parallel", "time, one declaration at a time")) d.compress
+  check "delta: two time profiles made a declaration at a time are compared"
+    ((jarr (Leanprof.Delta.compute (seq (timed 25000000)) (seq (timed 30000000))) "decls").size == 1)
+  check "delta: heartbeats are compared whatever the order of elaboration"
+    (((Leanprof.Delta.compute (report #[] #[] #[]) (seq (report #[] #[] #[]))).getObjValAs? Bool "comparable").toOption == some true)
+  check "delta: heartbeats are not compared with time"
+    (((Leanprof.Delta.compute (report #[] #[] #[]) (seq (timed 1))).getObjValAs? Bool "comparable").toOption == some false)
 
 end Tests.Regress

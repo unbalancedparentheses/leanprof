@@ -91,6 +91,16 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   `scripts/counts-check.py` (in CI) covers a package with
   `warningAsError`, `#guard_msgs`, a nested inductive type (Lean still
   fails on it with `diagnostics` on: reported) and `--compact`.
+  A file could also turn the counters off itself (`set_option diagnostics
+  false`, or a `diagnostics.threshold`), and the report said `counts:
+  true` with no counters. The driver now keeps the options a profile needs
+  whatever the file sets: after a `set_option` command (and the one `...
+  in` expands to) they are set again, and a term's or tactic's `set_option
+  ... in` of one of them is checked and ignored; every command is checked
+  afterwards, so code other than `set_option` that changes them is seen
+  too. With `lean` (no driver), where a file's `set_option` wins, and when
+  the driver sees such a change, the file is profiled again without
+  counts and `counts_missing` says which option, on which line.
 - The `Kernel` kind total and the per-file kernel columns disagreed (#8):
   5.3 G heartbeats against 2.3 G on the project. The columns split each
   command by its first child (an `Elab.async` task whose first child was
@@ -120,6 +130,20 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   `scripts/elab-time-check.py` (in CI): eight theorems doing the same work
   show about the same time (they showed 0.09 s to 0.68 s), adding up to no
   more than the process's wall time.
+  A file's `set_option Elab.async true` won over the driver's setting, and
+  the report still said `sequential: true` (declaration times 3.9 times the
+  process's wall time). The driver now keeps `Elab.async` off as it keeps
+  the counters on (above). With `lean`, and whenever Lean traces
+  `Elab.async` work in a time profile, the file's declarations are left out
+  of the report and said so: the file has `sequential: false` and
+  `times_missing` (why), the report's `sequential` is true only when every
+  file was elaborated one declaration at a time, and `times_missing` groups
+  the others by reason. `elab --since-last` and `compare` no longer put a
+  time profile made in parallel (every one made before, by v0.1.0 too)
+  beside one made a declaration at a time: the difference file says
+  `comparable: false` with the `reason` and how each was `measured`, and
+  `compare` says why and exits with 2 (`comparable` and `reason` in
+  `compare --json`); heartbeats compare as before.
 
 ### `elab --why`: unfold your own wrapper first
 

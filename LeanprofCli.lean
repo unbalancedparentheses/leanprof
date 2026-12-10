@@ -1372,11 +1372,25 @@ def compare (argv : List String) : IO UInt32 := do
   let new ← loadReport newPath
   let findings ← loadFindings explainPath
   -- reports of another Lean version or platform are not of the same code: said first
-  let (provCheck, refusals, provWarnings) := Leanprof.Contract.provenanceCheck
-    (← Leanprof.Contract.readReport basePath) (← Leanprof.Contract.readReport newPath)
+  let bj ← Leanprof.Contract.readReport basePath
+  let nj ← Leanprof.Contract.readReport newPath
+  let (provCheck, refusals, provWarnings) := Leanprof.Contract.provenanceCheck bj nj
   for w in refusals ++ provWarnings do
     say s!"warning: {w}{if refusals.contains w then " (the reports may not be comparable)" else ""}"
     notes.modify (·.push w)
+  -- two elab reports measured differently (heartbeats and time, or times made in parallel and
+  -- one declaration at a time): their costs are not put side by side; exit code 2
+  if base.isElab && new.isElab then
+    if let some why := Leanprof.Regress.elabIncomparable bj nj then
+      say s!"not compared: {why}"
+      if json then
+        IO.println (Json.mkObj [("schema", Leanprof.Contract.schema "compare"), ("leanprof", Json.str "compare"),
+          ("base", Json.str basePath), ("new", Json.str newPath), ("kind", Json.str "elab"),
+          ("comparable", Json.bool false), ("reason", Json.str why),
+          ("regressions", toJson (0 : Nat)), ("regressed", Json.bool false),
+          ("scopes", Json.arr #[]), ("copies", Json.arr #[]), ("notes", toJson ((← notes.get).push why)),
+          ("provenance", provCheck)]).pretty
+      return 2
   let mut regressions := 0
   let mut slowerDecls : Array String := #[]
   say s!"scopes (time: regression above +{fmt2 thr}% and {fmt2 minMs} ms; calls: any change)"
@@ -1475,6 +1489,7 @@ def compare (argv : List String) : IO UInt32 := do
     IO.println (Json.mkObj [("schema", Leanprof.Contract.schema "compare"), ("leanprof", Json.str "compare"),
       ("base", Json.str basePath), ("new", Json.str newPath),
       ("kind", Json.str (if base.isElab then "elab" else "run")),
+      ("comparable", Json.bool true), ("reason", Json.str ""),
       ("unit", Json.str (if base.exact then "heartbeats" else "ns")),
       ("threshold_pct", toJson thr), ("min_ms", toJson minMs),
       ("regressions", toJson regressions), ("regressed", Json.bool (regressions > 0)),

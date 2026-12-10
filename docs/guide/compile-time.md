@@ -182,6 +182,13 @@ still fails on a file only with `diagnostics` on (Lean 4.34 and 4.35 do on
 some nested inductive types; with `lean` instead of the driver, so does
 `#guard_msgs`), `elab` profiles that file again without it.
 
+A file cannot turn the counters off: the driver keeps `diagnostics` on and
+`diagnostics.threshold` at 0 whatever the file sets (`set_option`, and
+`set_option ... in` before a command, term or tactic). With `lean`, a
+file's own `set_option` wins, and code other than `set_option` can change
+them under the driver too: such a file is profiled again without counts,
+and the reason names the option and the line.
+
 Counts that were asked for and are missing are never dropped silently: the
 text report ends with "no exact counts (--counts) for N of M files" and the
 reason for each group of files, and `elab.json` has the same in
@@ -398,9 +405,13 @@ wall time of that declaration's own work, the declarations add up to no
 more than the file's wall time, and a file takes as long as the sum of its
 declarations, longer than `lake build` takes on a large file. Heartbeats
 (`--heartbeats`) count allocations per thread, which waiting does not
-change: they keep Lean's parallel elaboration. Reports from earlier
-versions measured times in parallel; compare times only between reports
-made the same way.
+change: they keep Lean's parallel elaboration. A file cannot turn
+`Elab.async` back on: leanprof-elab-driver keeps it off whatever the file
+sets. With `lean` (no driver), a file's `set_option Elab.async true` wins:
+that file's declarations are then left out of the report, the file says
+`"sequential": false` and why (`times_missing`), and so does the report.
+Reports from earlier versions measured times in parallel: `compare` and
+`elab --since-last` do not compare them with new ones, and say why.
 A command Lean expands into another (`theorem Foo.bar` into `namespace Foo
 theorem bar end`, `variable (x) in theorem t …` into `section variable (x)
 theorem t … end`, `set_option o v in …`) is traced twice, the outer

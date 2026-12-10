@@ -10,6 +10,16 @@ elab.json): the declarations' times add up to no more than the process's wall
 time, and equal work shows equal times. Heartbeats keep Lean's parallel
 elaboration (waiting does not change them).
 
+A file can turn `Elab.async` back on. With `set_option Elab.async true` (at
+the top, or `... in` before each theorem) the driver keeps it off: the report
+said `sequential: true` with times 3.9 times the process's wall time. `lean`
+(`--no-driver`) lets the file win: then no declaration's time is reported, the
+file and the report say `sequential: false`, and why. A command of the file's
+own that turns it on is seen by the driver after the command, with the same
+outcome. And a time profile made in parallel (as all were before) is not
+compared with one made a declaration at a time, by `elab --since-last` or
+`compare`: their difference is how they were measured.
+
 CI runs it; run it from anywhere: python3 scripts/elab-time-check.py [path/to/leanprof]
 """
 import json
@@ -37,6 +47,19 @@ def check(what, ok, detail=""):
 THEOREMS = "".join(f"theorem t{i} : (List.range {n}).foldl (· + ·) 0 = {n * (n - 1) // 2} := by decide +kernel\n"
                    for i, n in enumerate(range(3000, 3008)))
 
+
+def profile(name, flags):
+    """`leanprof elab FLAGS NAME` in `d`: the report, each theorem's time, the process's wall time."""
+    p = subprocess.run([LP, "elab", *flags, "--out", "elab.json", name], cwd=d, capture_output=True, text=True)
+    j = json.load(open(os.path.join(d, "elab.json"))) if p.returncode == 0 else {}
+    # per declaration (work after the last command is on a line of its own, named after it)
+    per = {}
+    for s in j.get("scopes", []):
+        if "theorem t" in s["name"]:
+            per[s["key"]] = per.get(s["key"], 0) + s["total"]
+    return j, list(per.values()), (j.get("files") or [{}])[0].get("wall_ns", 0)
+
+
 d = tempfile.mkdtemp(prefix="leanprof-elabtime.")
 try:
     shutil.copy(os.path.join(ROOT, "lean-toolchain"), d)
@@ -58,6 +81,60 @@ try:
               len(times) == 8 and sum(times) <= wall, f"sum {sum(times) / 1e9:.3f} s, wall {wall / 1e9:.3f} s")
         check(f"{what}: the same work shows about the same time (no wait for the ones before)",
               len(times) == 8 and max(times) <= 3 * min(times), [round(t / 1e9, 3) for t in times])
+    with open(os.path.join(d, "Top.lean"), "w") as f:
+        f.write("set_option Elab.async true\n" + THEOREMS)
+    with open(os.path.join(d, "In.lean"), "w") as f:
+        f.write("".join("set_option Elab.async true in\n" + t + "\n" for t in THEOREMS.splitlines()))
+    with open(os.path.join(d, "Cmd.lean"), "w") as f:
+        f.write("import Lean\nopen Lean Elab Command in\n"
+                "elab \"#async_on\" : command => modifyScope fun sc => { sc with opts := Elab.async.set sc.opts true }\n"
+                "#async_on\n" + THEOREMS)
+    for name in ("Top", "In"):
+        for flags in ([], ["--compact"]):
+            j, times, wall = profile(name + ".lean", flags)
+            what = f"{name}.lean ({'set_option Elab.async true' + (' in' if name == 'In' else '')}), {' '.join(flags) or 'driver'}"
+            check(f"{what}: the driver keeps declarations one at a time",
+                  j.get("sequential") is True and len(times) == 8 and sum(times) <= wall,
+                  f"sequential {j.get('sequential')}, sum {sum(times) / 1e9:.3f} s, wall {wall / 1e9:.3f} s")
+    for name, flags, said in (("Top", ["--no-driver"], "the file sets `Elab.async` (line 1)"),
+                              ("Cmd", [], "code other than `set_option` changed `Elab.async`")):
+        j, times, _ = profile(name + ".lean", flags)
+        f = (j.get("files") or [{}])[0]
+        why = f.get("times_missing", "")
+        what = f"{name}.lean, {' '.join(flags) or 'driver'}"
+        check(f"{what}: Elab.async turned on by the file: the report does not say sequential",
+              j.get("sequential") is False and f.get("sequential") is False, (j.get("sequential"), f))
+        check(f"{what}: ... no declaration's time is reported, and why",
+              not times and said in why and j.get("times_missing") == [{"reason": why, "files": [name + ".lean"]}],
+              (times, why, j.get("times_missing")))
+    # a time profile made in parallel (as every one before `sequential` was recorded) is not
+    # compared with one made a declaration at a time: `elab --since-last` and `compare`
+    p = subprocess.run([LP, "elab", "--since-last", "P.lean"], cwd=d, capture_output=True, text=True)
+    onsave = os.path.join(d, ".lake", "leanprof", "onsave")
+    base = os.path.join(onsave, "P.lean.base.json")
+    old = json.load(open(base)) if os.path.exists(base) else {}
+    old["sequential"] = False
+    for k in ("total",):
+        old[k] = old.get(k, 0) * 4
+    for sc in old.get("scopes", []):
+        sc["total"] = sc["total"] * 4
+    with open(base, "w") as f:
+        json.dump(old, f)
+    with open(os.path.join(d, "parallel.json"), "w") as f:
+        json.dump(old, f)
+    p = subprocess.run([LP, "elab", "--since-last", "P.lean"], cwd=d, capture_output=True, text=True)
+    delta = os.path.join(onsave, "P.lean.delta.json")
+    dj = json.load(open(delta)) if os.path.exists(delta) else {}
+    check("--since-last: a parallel time profile is not compared with a sequential one, and says why",
+          dj.get("comparable") is False and not dj.get("decls") and "measured differently" in dj.get("reason", "")
+          and dj.get("measured") == {"base": "time, declarations in parallel", "new": "time, one declaration at a time"}
+          and "measured differently" in p.stdout, (dj, p.stdout[-800:]))
+    c = subprocess.run([LP, "compare", "--json", "parallel.json", os.path.join(onsave, "P.lean.json")], cwd=d,
+                       capture_output=True, text=True)
+    cj = json.loads(c.stdout) if c.stdout.strip() else {}
+    check("compare: a parallel time profile and a sequential one are not compared (exit code 2), and why",
+          c.returncode == 2 and cj.get("comparable") is False and "measured differently" in cj.get("reason", "")
+          and cj.get("scopes") == [], (c.returncode, c.stdout[-800:], c.stderr[-800:]))
     p = subprocess.run([LP, "elab", "--heartbeats", "--out", "hb.json", "P.lean"], cwd=d, capture_output=True, text=True)
     j = json.load(open(os.path.join(d, "hb.json"))) if p.returncode == 0 else {}
     check("heartbeats: Lean's parallel elaboration", j.get("sequential") is False, p.stderr[-1500:])

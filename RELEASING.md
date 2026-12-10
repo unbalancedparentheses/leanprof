@@ -36,7 +36,10 @@ It must include:
   `runtime.copies` no longer includes its callee's; those are
   `runtime.inherited`). Time reports (`elab` without `--heartbeats`) of
   0.1.0 measured declarations in parallel and are not comparable with
-  0.2.0's.
+  0.2.0's: `compare` refuses them (exit code 2, `comparable: false` in
+  `compare --json`) and so does `elab --since-last`. `elab.json` also has
+  `times_missing` (and `sequential`, `times_missing` per file), and
+  `doctor --json`'s `removed_instrumented_objects` name a `build_dir`.
 
 The version is 0.2.0, not 0.1.1: there are new commands and schema
 versions. Remove this section when the release is out.

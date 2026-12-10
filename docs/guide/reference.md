@@ -258,8 +258,10 @@ costliest functions: `name`, `ns`). Compile reports from `elab`
 (`elab.json`, version 4, schema `leanprof.elab` version 2) have
 `"elab": true`, `"project"` (true with `--project`), `"unit": "ns"` or
 `"heartbeats"`, `total` (the sum of the files' `total`), `sequential`
-(true with times: declarations elaborated one at a time, so each time is
-the declaration's own work; false with heartbeats), `threshold`,
+(true with times when every file's declarations were elaborated one at a
+time, so each time is the declaration's own work; false with heartbeats,
+and when a file was elaborated in parallel all the same: `times_missing`
+lists those files by reason), `threshold`,
 `timing` (`build_ns`, `profile_ns`, `report_ns`, `jobs`) and arrays. Every
 cost below (`total`, `elab`, `kernel`, `compile`, `lint`, `amount`) is in
 `unit`: nanoseconds, or heartbeats with `--heartbeats`. A field named `*_ns`
@@ -273,7 +275,10 @@ is always nanoseconds.
 - `files`: `file`, `module`, `key` (`module M`), `total`, `elab`, `kernel`,
   `compile`, `lint`, `wall_ns` (the `lean` process, imports included, in
   nanoseconds in either unit), `errors`, `counts` (with `--counts`: this
-  file's counts are in the report) and `counts_missing` (why not, or "");
+  file's counts are in the report), `counts_missing` (why not, or ""),
+  `sequential` (times: its declarations were elaborated one at a time) and
+  `times_missing` (why not, or "": then none of its declarations is in the
+  report);
 - `tactics`: `pos`, `tactic`, `amount`, `count`;
 - `repeated`: `class`, `op`, `count`, `total`, `first_at`;
 - `constants`: as in `unfolded`, plus `module` and the exact counts
@@ -358,7 +363,11 @@ the file (`FILE.lean.base.json`), writes the difference to
 base, unless `--keep-base` or the file has errors. The format (version 1):
 
 - `kind` (`elab`), `unit` (`heartbeats` or `ns`), `comparable` (false when
-  the two reports were made in different units), `first` (true when there
+  the two reports were measured differently: in different units, or times
+  made with Lean's parallel elaboration and one declaration at a time, as
+  reports of v0.1.0 and of this version are), `reason` (why not, or
+  `""`), `measured` (`base` and `new`: `heartbeats`, `time, one declaration
+  at a time` or `time, declarations in parallel`), `first` (true when there
   was no base: nothing is compared);
 - `decls`: the declarations whose cost changed by more than 1,000
   heartbeats (time: by more than 10% and 1 ms, `compare`'s default

@@ -14,9 +14,19 @@ The package has three modules:
   `diagnostics` on (`Unknown constant _nested...rec`): its counts are still
   missing, and the report must say why.
 
+And three that turn Lean's counters off themselves:
+
+- `Proj/S.lean`: `set_option diagnostics false` at the top, and
+  `set_option diagnostics.threshold` in a term and `set_option diagnostics
+  false in` in a tactic: the driver keeps the counters on (the file had
+  `counts: true` and no counters); `lean` lets the file's options win, so the
+  file has no counts there and the report says why;
+- `Proj/C.lean`: a command of the file's own that turns them off: the driver
+  sees it after the command and the file has no counts, with why.
+
 Checks: W and A have their counts, with the driver and (W) with `lean`; N has
 none, and the text, stderr and the JSON (`counts_missing`, per file and
-grouped) say why; `--compact --counts` says it records none. CI runs it; run it
+grouped) say why; `--compact --counts` says it records none; S and C as above. CI runs it; run it
 from anywhere: python3 scripts/counts-check.py [path/to/leanprof]
 """
 import json
@@ -47,7 +57,21 @@ package proj where
   leanOptions := #[⟨`warningAsError, true⟩]
 @[default_target] lean_lib Proj
 """,
-    "Proj.lean": "import Proj.A\nimport Proj.W\nimport Proj.N\n",
+    "Proj.lean": "import Proj.A\nimport Proj.W\nimport Proj.N\nimport Proj.S\nimport Proj.C\n",
+    "Proj/S.lean": """set_option diagnostics false
+def s (n : Nat) : Nat := n + 3
+theorem s_pos (n : Nat) : s n > 2 := by
+  set_option diagnostics false in simp [s]
+theorem s_pos' (n : Nat) : s n > 1 := set_option diagnostics.threshold 100000 in by simp [s]
+""",
+    "Proj/C.lean": """import Lean
+open Lean Elab Command in
+/-- Turns Lean's counters off for what follows. -/
+elab "#no_counters" : command => modifyScope fun sc => { sc with opts := sc.opts.setBool `diagnostics false }
+#no_counters
+def c (n : Nat) : Nat := n + 4
+theorem c_pos (n : Nat) : c n > 3 := by simp [c]
+""",
     "Proj/W.lean": """import Lean
 open Lean Elab Command in
 /-- Warns only when Lean's `diagnostics` is on. -/
@@ -123,6 +147,26 @@ try:
     check("lean: the counting setup keeps the package's other settings and turns warningAsError off",
           os.path.exists(setup) and json.load(open(setup)).get("options", {}).get("warningAsError") is False
           and json.load(open(setup)).get("name") == "Proj.W", setup)
+
+    # a file that turns the counters off (issue #4): the driver keeps them on
+    p, j = elab(d, "--counts", "Proj/S.lean")
+    f = files(j).get("Proj/S.lean", {})
+    check("driver: a file's set_option diagnostics false (command, term, tactic) does not turn the counters off",
+          f.get("counts") is True and f.get("counts_missing") == "" and "s" in counted_names(j),
+          (f, sorted(counted_names(j))[:20], p.stderr[-1500:]))
+    p, j = elab(d, "--no-driver", "--counts", "Proj/S.lean")
+    f = files(j).get("Proj/S.lean", {})
+    reason = f.get("counts_missing", "")
+    check("lean: a file's set_option diagnostics false wins: no counts, and why (each option, its line)",
+          f.get("counts") is False and "`diagnostics` (line 1)" in reason and "`diagnostics.threshold` (line 5)" in reason
+          and j.get("counts_missing") == [{"reason": reason, "files": ["Proj/S.lean"]}] and reason in p.stdout,
+          (f, p.stdout[-1000:], p.stderr[-1000:]))
+    p, j = elab(d, "--counts", "Proj/C.lean")
+    f = files(j).get("Proj/C.lean", {})
+    reason = f.get("counts_missing", "")
+    check("driver: a command of the file that turns the counters off: no counts, and why",
+          f.get("counts") is False and "code other than `set_option` changed `diagnostics`" in reason
+          and j.get("counts_missing") == [{"reason": reason, "files": ["Proj/C.lean"]}], (f, p.stderr[-1500:]))
 
     p, j = elab(d, "--compact", "--counts", "Proj/A.lean")
     miss = j.get("counts_missing") or [{}]

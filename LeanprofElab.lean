@@ -442,6 +442,9 @@ structure FileCost where
   firstError : String := ""
   /-- With `--counts`: why this file has no counts (profiled again without them), or "". -/
   countsMissing : String := ""
+  /-- Times: why this file's declarations were not elaborated one at a time (its
+  per-declaration times are then left out of the report), or "". -/
+  timesMissing : String := ""
 
 /-- One source range's elaborations: inclusive cost, how many times, what it is. -/
 structure RangeCost where
@@ -489,6 +492,11 @@ structure Acc where
   command's first and last line, and the driver's description (JSON: `name`,
   `written`, `reaches`). -/
   wrappers : Array (String × Nat × Nat × String) := #[]
+  /-- An `Elab.async` trace: Lean elaborated some of the file on worker threads (not merged). -/
+  asyncTraced : Bool := false
+  /-- The options of `forcedOptions` the file changed, as (option, line): from the driver
+  (`leanprof-overridden`) or the source (`sourceOverrides`) (not merged). -/
+  overridden : Array (String × Nat) := #[]
 
 /-- `s` without whitespace. -/
 def squash (s : String) : String := String.ofList (s.toList.filter fun c => !c.isWhitespace)
@@ -651,6 +659,7 @@ def Acc.addParsed (a : Acc) (file : String) (scale : Float) (m : Json) (p : Pars
         c := { c with diag := c.diag.insert (name, ctr) (c.diag.getD (name, ctr) 0 + n) }
       return { a with lines := a.lines.insert key c }
     | .trace nodes => pure nodes
+  if nodes.any (·.cls == "Elab.async") then a := { a with asyncTraced := true }
   let some root := nodes[0]? | return a
   -- A command Lean expands into others (`theorem Foo.bar` into `namespace Foo theorem bar
   -- end`, `variable (x) in theorem t ...` into `section variable (x) theorem t ... end`,
@@ -1121,9 +1130,49 @@ def profileSetup (setup : FilePath) (module : String) (overrides : List (String 
   IO.FS.writeFile out (j.setObjVal! "options" opts).compress
   return out
 
+/-- The options of `setupOverrides` a profile cannot do without: with `--counts`, Lean's
+counters on for every command; times, one declaration at a time. -/
+def forcedOptions (o : Opts) : List String :=
+  (if o.defs && o.diagnostics then ["diagnostics", "diagnostics.threshold"] else []) ++
+  (if o.sequential then ["Elab.async"] else [])
+
+/-- Whether `set_option name value` gives an option of `forcedOptions` another value than the
+profile's. -/
+def overridesForced (name value : String) : Bool :=
+  (name == "diagnostics" && value == "false") || (name == "diagnostics.threshold" && value != "0") ||
+    (name == "Elab.async" && value == "true")
+
+/-- The `set_option`s of `forcedOptions o` in a file's code that change them, as (option,
+line): `lean` lets a file's `set_option` win over `-D` and the setup's options. Only what the
+source spells out (`codeOnly`: not in comments); a `set_option` a macro writes is not seen.
+The driver keeps the options whatever the file sets, and reports a change made otherwise
+(`leanprof-overridden`). -/
+def sourceOverrides (o : Opts) (src : Array String) : Array (String × Nat) := Id.run do
+  let forced := forcedOptions o
+  if forced.isEmpty then return #[]
+  let mut out := #[]
+  for (l, i) in (codeOnly src).toList.zipIdx do
+    let parts := (l.splitOn "set_option").drop 1
+    for part in parts do
+      match (part.splitOn " ").filter (!·.isEmpty) with
+      | name :: value :: _ =>
+        if forced.contains name && overridesForced name value then out := out.push (name, i + 1)
+      | _ => pure ()
+  return out
+
+/-- Why a file's options were not the profile's: `over` (option, line) as the driver
+(`exact`) or the source (`sourceOverrides`) reported them. -/
+def overrideWhy (exact : Bool) (over : Array (String × Nat)) : String :=
+  let what := ", ".intercalate (over.toList.map fun (k, l) => s!"`{k}` ({if exact then "seen after the command at " else ""}line {l})")
+  if exact then s!"code other than `set_option` changed {what}, which the profile sets"
+  else s!"the file sets {what} with `set_option`, which wins over leanprof's options when elaborating " ++
+    "with `lean` (leanprof-elab-driver keeps them)"
+
 /-- Elaborate one file and fold its trace into a fresh accumulator; its
-messages are read as Lean prints them, so a large trace is never held whole. -/
-partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Acc := do
+messages are read as Lean prints them, so a large trace is never held whole.
+Elaborated again when the first try failed for a reason of leanprof's (see
+below); `profileFile` checks how the one kept was elaborated. -/
+partial def elaborateFile (le : LeanEnv) (o : Opts) (file module : String) : IO Acc := do
   let source ← try IO.FS.readFile file catch _ => pure ""
   let src := (source.splitOn "\n").toArray
   let scale : Float := if o.heartbeats then 1 else 1e9
@@ -1143,6 +1192,8 @@ partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Ac
     env := #[("LEAN_PATH", some le.path), ("LEAN_SYSROOT", some le.sysroot.toString)],
     stdout := .piped, stderr := .null, stdin := .null }
   let acc ← IO.mkRef ({ files := #[(file, ({ module } : FileCost))], src, srcSq := (codeOnly src).map squash, exact } : Acc)
+  -- options the driver reports the file changed (`leanprof-overridden`)
+  let overridden ← IO.mkRef (#[] : Array (String × Nat))
   readMessages (IO.FS.Stream.ofHandle child.stdout) fun m p => do
     if str m "severity" == "information" then
       let d := str m "data"
@@ -1159,6 +1210,9 @@ partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Ac
         let (l, _) := at_ "pos"
         let (el, _) := at_ "endPos"
         acc.modify fun a => { a with wrappers := a.wrappers.push (file, l, el, (d.drop 17).toString) }
+      else if d.startsWith "leanprof-overridden " then
+        let (l, _) := at_ "pos"
+        overridden.modify (·.push ((d.drop 20).toString, l))
       else if d.startsWith "leanprof-range " then
         let (l, c) := at_ "pos"
         let (el, ec) := at_ "endPos"
@@ -1176,8 +1230,20 @@ partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Ac
   -- `lean` reports what is wrong
   if exact && (code ≥ 2 || (code == 1 && a.grand == 0 && (a.files[0]?.map (·.2.errors)).getD 0 == 0)) then
     IO.eprintln s!"leanprof: {file}: leanprof-elab-driver could not elaborate it (exit code {code}); elaborating with `lean` instead"
-    return ← profileFile le { o with driver := false } file module
+    return ← elaborateFile le { o with driver := false } file module
   let a := { a with files := a.files.modify 0 fun (k, f) => (k, { f with wallNs := t1 - t0 }), src := #[], srcSq := #[] }
+  -- the options the profile needs, changed by the file: as the driver saw it (it keeps them
+  -- against `set_option`), else as the source spells it out
+  let over ← if exact then overridden.get else pure (sourceOverrides o src)
+  let a := { a with overridden := over }
+  -- `--counts`, and the file turned Lean's counters off for some commands: profiled again
+  -- without them, and said so (issue #4)
+  let diagOver := over.filter (·.1.startsWith "diagnostics")
+  if o.defs && o.diagnostics && !diagOver.isEmpty then
+    let why := overrideWhy exact diagOver ++ ": its counts would be incomplete, so it was profiled again without them"
+    IO.eprintln s!"leanprof: {file}: {why}, so no exact counts for it"
+    let b ← elaborateFile le { o with diagnostics := false } file module
+    return { b with files := b.files.modify 0 fun (k, f) => (k, { f with countsMissing := why }) }
   -- `diagnostics` can make Lean fail where it otherwise does not (4.35: nested inductive
   -- types, "Unknown constant `_nested.…rec`"): then profile the file again without it
   let errors : Nat := (a.files[0]?.map (·.2.errors)).getD 0
@@ -1190,10 +1256,10 @@ partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Ac
     l.startsWith "import " || l.startsWith "public import " || l.startsWith "meta import " || l == "module").foldl
       (fun m (_, i) => max m (i + 1)) 0
   if errors > 0 && !setupArgs.isEmpty && firstLine ≤ headerEnd + 1 then
-    let b ← profileFile le { o with setup := false } file module
+    let b ← elaborateFile le { o with setup := false } file module
     if (b.files[0]?.map (·.2.errors)).getD (0 : Nat) < errors then return b
   if errors > 0 && o.defs && o.diagnostics then
-    let b ← profileFile le { o with diagnostics := false } file module
+    let b ← elaborateFile le { o with diagnostics := false } file module
     let without := (b.files[0]?.map (·.2.errors)).getD (0 : Nat)
     if without < errors then
       let first := (a.files[0]?.map (·.2.firstError)).getD ""
@@ -1203,6 +1269,22 @@ partial def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Ac
       IO.eprintln s!"leanprof: {file}: {why}, so no exact counts for it"
       return { b with files := b.files.modify 0 fun (k, f) => (k, { f with countsMissing := why }) }
   return a
+
+/-- `elaborateFile`, and with times, whether its declarations were elaborated one at a
+time: if not (the file turned `Elab.async` back on, as the driver or the source says, or
+Lean traced `Elab.async` work), their times include the time each waited for a worker
+thread, so none of them is reported, and the file says why (issue #5). -/
+def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Acc := do
+  let a ← elaborateFile le o file module
+  if !o.sequential then return a
+  let asyncOver := a.overridden.filter (·.1 == "Elab.async")
+  if asyncOver.isEmpty && !a.asyncTraced then return a
+  let why := (if asyncOver.isEmpty then "Lean elaborated declarations of it in parallel (`Elab.async` traces)"
+    else overrideWhy a.exact asyncOver) ++
+    ": their times include waiting for a worker thread, so no declaration's time is reported"
+  IO.eprintln s!"leanprof: {file}: {why}"
+  return { a with files := a.files.modify 0 (fun (k, f) => (k, { f with timesMissing := why })),
+                  lines := {}, tactics := {}, ranges := {}, tacticRanges := {} }
 
 /-- Profile `files` with `jobs` Lean processes at a time; results in the order of `files`. -/
 def profileAll (le : LeanEnv) (o : Opts) (files : Array (String × String)) (jobs : Nat) : IO (Array Acc) := do
@@ -1768,6 +1850,20 @@ def main (argv : List String) : IO UInt32 := do
     for (why, fs) in missing do
       IO.println s!"    {why}"
       IO.println s!"      {", ".intercalate (fs.toList.take 5)}{if fs.size > 5 then s!" and {fs.size - 5} more" else ""}"
+  -- times, and files whose declarations were elaborated in parallel all the same: why
+  -- (`times_missing`); none of their declarations is in the report
+  let notSeq : Array (String × Array String) := (acc.files.qsort (·.1 < ·.1)).foldl (init := #[]) fun m (f, c) =>
+    if c.timesMissing.isEmpty then m else match m.findIdx? (·.1 == c.timesMissing) with
+      | some i => m.modify i fun (w, fs) => (w, fs.push f)
+      | none => m.push (c.timesMissing, #[f])
+  -- what the report says of how it was measured: one declaration at a time only if every file was
+  let sequential := o.sequential && notSeq.isEmpty
+  unless notSeq.isEmpty do
+    let n := notSeq.foldl (· + ·.2.size) 0
+    IO.println s!"\n  no declaration times for {n} of {acc.files.size} {if acc.files.size == 1 then "file" else "files"} (not elaborated one declaration at a time; the report is not sequential):"
+    for (why, fs) in notSeq do
+      IO.println s!"    {why}"
+      IO.println s!"      {", ".intercalate (fs.toList.take 5)}{if fs.size > 5 then s!" and {fs.size - 5} more" else ""}"
   -- for #leanprof and compare
   let constJson (s : String) (kind : String) (amount : Float) (count : Nat) : List (String × Json) :=
     let l := locOf s
@@ -1853,6 +1949,8 @@ def main (argv : List String) : IO UInt32 := do
     ("errors", toJson c.errors), ("first_error", Json.str c.firstError),
     -- `--counts`: whether this file's counts are in the report, and why not
     ("counts", Json.bool (o.diagnostics && (countsWhy c).isEmpty)), ("counts_missing", Json.str (countsWhy c)),
+    -- times: whether its declarations were elaborated one at a time, and why not
+    ("sequential", Json.bool (o.sequential && c.timesMissing.isEmpty)), ("times_missing", Json.str c.timesMissing),
     ("repeated", topOf (fileReps.getD f #[])),
     ("unfolded", topOf (((fileConsts.getD f {}).toArray.filter (·.2.2.1 > 0)).map fun (s, (kind, x, t, n)) =>
       (x, Json.mkObj (constJson s kind x t |>.map fun (k, v) => if k == "sites" then (k, toJson n) else (k, v)))))]
@@ -1864,7 +1962,7 @@ def main (argv : List String) : IO UInt32 := do
     (Json.mkObj [("mode", Json.str "elab"), ("heartbeats", Json.bool o.heartbeats), ("project", Json.bool o.project),
       ("globs", toJson o.globs), ("counts", Json.bool o.diagnostics), ("defs", Json.bool o.defs),
       ("threshold", toJson o.thresholdValue), ("driver", Json.bool !le.driver.isEmpty), ("compact", Json.bool o.compact),
-      ("sequential", Json.bool o.sequential)])
+      ("sequential", Json.bool sequential)])
   let report :=
     (Json.mkObj [("version", toJson Leanprof.Contract.elabReportVersion),
       ("schema", Leanprof.Contract.schema "elab" Leanprof.Contract.elabSchemaVersion), ("provenance", prov),
@@ -1887,7 +1985,9 @@ def main (argv : List String) : IO UInt32 := do
       ("threshold", toJson o.thresholdValue), ("counts", Json.bool (o.defs && o.diagnostics)),
       -- times: declarations elaborated one at a time, so each time is the declaration's own
       -- work (no wait for a worker thread); heartbeats: Lean's parallel elaboration
-      ("sequential", Json.bool o.sequential),
+      ("sequential", Json.bool sequential),
+      -- times, and files elaborated in parallel all the same: why (each reason once, with its files)
+      ("times_missing", Json.arr (notSeq.map fun (why, fs) => Json.mkObj [("reason", Json.str why), ("files", toJson fs)])),
       -- `--counts` asked for and not recorded: why (each reason once, with its files)
       ("counts_missing", Json.arr (missing.map fun (why, fs) => Json.mkObj [("reason", Json.str why), ("files", toJson fs)])),
       -- `--why`: Lean's `simp only` list for each `simp` call

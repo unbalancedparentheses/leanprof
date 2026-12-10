@@ -30,6 +30,26 @@ def jnum (j : Json) (k : String) : Float :=
   | .ok (.num n) => n.toFloat
   | _ => 0
 def jarr (j : Json) (k : String) : Array Json := (j.getObjVal? k >>= Json.getArr?).toOption.getD #[]
+
+/-- How an `elab` report's costs were measured: `heartbeats` (whatever the order Lean
+elaborated in: waiting for a thread does not change them); `time, one declaration at a
+time` (`sequential`: each declaration's time is its own work); or `time, declarations in
+parallel` (Lean's parallel elaboration: a declaration's time includes waiting for a worker
+thread and sharing the CPU with others, which is how every time profile was made before
+`sequential` was recorded, and what a file that turns `Elab.async` back on gets). -/
+def elabMeasurement (j : Json) : String :=
+  if jstr j "unit" == "heartbeats" then "heartbeats"
+  else if (j.getObjValAs? Bool "sequential").toOption.getD false then "time, one declaration at a time"
+  else "time, declarations in parallel"
+
+/-- Why the costs of two `elab` reports cannot be put side by side, or none: they were
+measured differently (`elabMeasurement`). A time profile made in parallel is several times
+one made a declaration at a time, on the same code. -/
+def elabIncomparable (b n : Json) : Option String :=
+  let mb := elabMeasurement b
+  let mn := elabMeasurement n
+  if mb == mn then none
+  else some s!"the reports were measured differently ({mb} vs {mn}): their costs cannot be compared"
 def jnat (j : Json) (k : String) : Nat := (jnum j k).toUInt64.toNat
 
 /-- How many entries `elab` keeps per line in `causes`, and in `repeated` and per

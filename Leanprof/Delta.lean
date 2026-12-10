@@ -136,12 +136,23 @@ def elabDelta (t : Thresholds) (bj nj : Json) : Json := Id.run do
     ("errors", toJson (errors nj)),
     ("threshold", toJson ni.threshold)]
 
-/-- The difference from `bj` to `nj`, two `elab` reports. Other reports, or reports
-in different units, are not compared: the result says so (`comparable: false`). -/
+/-- Why `bj` and `nj` cannot be compared, or none: not both `elab` reports, or measured
+differently (`elabIncomparable`: in other units, or times made in parallel and one
+declaration at a time). -/
+def incomparable (bj nj : Json) : Option String :=
+  if !isElab bj || !isElab nj then some "the earlier profile is not an elab report"
+  else elabIncomparable bj nj
+
+/-- The difference from `bj` to `nj`, two `elab` reports. Reports that cannot be compared
+(`incomparable`) are not: the result says so (`comparable: false`) and why (`reason`).
+`measured`: how each was measured (`elabMeasurement`). -/
 def compute (bj nj : Json) (t : Thresholds := {}) : Json :=
-  let comparable := isElab bj && isElab nj && heartbeats bj == heartbeats nj
+  let why := incomparable bj nj
+  let comparable := why.isNone
   let head := [("version", toJson version), ("delta", Json.bool true), ("kind", Json.str "elab"),
-    ("unit", Json.str (if heartbeats nj then "heartbeats" else "ns")), ("comparable", Json.bool comparable)]
+    ("unit", Json.str (if heartbeats nj then "heartbeats" else "ns")), ("comparable", Json.bool comparable),
+    ("reason", Json.str (why.getD "")),
+    ("measured", Json.mkObj [("base", Json.str (elabMeasurement bj)), ("new", Json.str (elabMeasurement nj))])]
   if !comparable then Json.mkObj (head ++ [("first", Json.bool false)])
   else match elabDelta t bj nj with
     | .obj kvs => Json.mkObj (head ++ [("first", Json.bool false)] ++ kvs.toList.map fun ⟨k, v⟩ => (k, v))
@@ -150,7 +161,9 @@ def compute (bj nj : Json) (t : Thresholds := {}) : Json :=
 /-- The difference written when there is nothing to compare with yet. -/
 def first (nj : Json) : Json :=
   Json.mkObj [("version", toJson version), ("delta", Json.bool true), ("kind", Json.str "elab"),
-    ("unit", Json.str (if heartbeats nj then "heartbeats" else "ns")), ("comparable", Json.bool true), ("first", Json.bool true)]
+    ("unit", Json.str (if heartbeats nj then "heartbeats" else "ns")), ("comparable", Json.bool true),
+    ("reason", Json.str ""), ("measured", Json.mkObj [("base", Json.null), ("new", Json.str (elabMeasurement nj))]),
+    ("first", Json.bool true)]
 
 def fmtAmount (hb : Bool) (x : Float) : String :=
   if hb then fmtKHB x else s!"{fmt2 (x / 1e6)} ms"
@@ -160,7 +173,8 @@ def summary (d : Json) (top : Nat := 5) : Array String := Id.run do
   if (d.getObjValAs? Bool "first").toOption.getD false then
     return #["no earlier profile to compare with: the next one is compared with this one"]
   if (d.getObjValAs? Bool "comparable").toOption == some false then
-    return #["not compared: the earlier profile is not an elab report in the same unit; the next run is compared with this one"]
+    let why := jstr d "reason"
+    return #[s!"not compared: {if why.isEmpty then "the earlier profile cannot be compared with this one" else why}; the next run is compared with this one"]
   let hb := jstr d "unit" == "heartbeats"
   let decls := jarr d "decls"
   let tot := (d.getObjVal? "total").toOption.getD Json.null
