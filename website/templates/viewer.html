@@ -1,0 +1,186 @@
+<div class="viewer-wrap">
+  <h1>Report Viewer</h1>
+  <p class="viewer-lead">Drop any <code>leanprof</code> JSON report (<code>report.json</code>, <code>elab.json</code>, <code>build-memory.json</code>, <code>measure.json</code>, or <code>.json.gz</code>) to inspect flame graphs, type-class synthesis trees, build timelines, and tables right in your browser. Drop two reports of the same kind (base first, then new) to compare them side by side. <strong>100% client-side</strong> — files never leave your machine.</p>
+
+  <div class="viewer-bar" id="v-bar">
+    <span class="viewer-files" id="v-files"></span>
+    <button type="button" id="v-add">+ Add / compare file</button>
+    <a class="vbtn" id="v-download" download="leanprof-report.html" href="#">Download offline HTML</a>
+    <a class="vbtn" id="v-tab" target="_blank" rel="noopener" href="#">Open full tab</a>
+    <button type="button" id="v-reset">Reset</button>
+  </div>
+
+  <div class="dropzone" id="v-drop" tabindex="0" role="button" aria-label="Drop or select leanprof JSON report files">
+    <p class="dz-title">Drop leanprof <code>.json</code> or <code>.json.gz</code> reports here</p>
+    <p class="dz-hint">or click to browse · supports <code>run</code>, <code>sample</code>, <code>elab</code>, <code>build-memory</code>, <code>measure</code>, and two-file diffs</p>
+    <input type="file" id="v-input" accept=".json,.gz,application/json,application/gzip" multiple hidden>
+  </div>
+
+  <div class="viewer-samples" id="v-samples">
+    <span>Try a published report:</span>
+    <button type="button" data-url="../docs/profiles/batteries-v4.35.0/elab.json.gz" data-name="batteries-v4.35.0/elab.json.gz">Batteries v4.35.0 (195 modules)</button>
+    <button type="button" data-url="../docs/profiles/mathlib-v4.35.0-slowest-40/elab.json.gz" data-name="mathlib-v4.35.0-slowest-40/elab.json.gz">Mathlib v4.35.0 (40 slowest)</button>
+    <button type="button" data-url="../docs/profiles/mathlib-v4.35.0-all/summary.json.gz" data-name="mathlib-v4.35.0-all/summary.json.gz">Mathlib v4.35.0 (all 8,624 summary)</button>
+  </div>
+
+  <p class="viewer-status" id="v-status" role="status"></p>
+  <iframe class="viewer-frame" id="v-frame" title="leanprof interactive report"></iframe>
+</div>
+
+<script id="lp-viewer-assets" type="application/json">{{viewer_assets}}</script>
+<script>
+"use strict";
+(function () {
+  const assets = JSON.parse(document.getElementById("lp-viewer-assets").textContent);
+  const drop = document.getElementById("v-drop");
+  const input = document.getElementById("v-input");
+  const bar = document.getElementById("v-bar");
+  const filesEl = document.getElementById("v-files");
+  const statusEl = document.getElementById("v-status");
+  const frame = document.getElementById("v-frame");
+  const dlLink = document.getElementById("v-download");
+  const tabLink = document.getElementById("v-tab");
+  const samples = document.getElementById("v-samples");
+
+  let loaded = []; // [{name, kind, data}]
+  let currentUrl = null;
+
+  function kindOf(j) {
+    if (j && j.kind === "build-memory") return "build-memory";
+    if (j && j.leanprof === "measure") return "measure";
+    if (j && j.elab === true) return "elab";
+    if (j && j.sampled === true) return "sample";
+    if (j && (Array.isArray(j.scopes) || Array.isArray(j.copies) || Array.isArray(j.allocations))) return "run";
+    return null;
+  }
+  function kindClass(k) { return k === "sample" ? "run" : k; }
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  async function parseBuffer(buf, name) {
+    const u8 = new Uint8Array(buf);
+    let text;
+    if (u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b) {
+      if (typeof DecompressionStream !== "function") {
+        throw new Error(name + ": gzip decompression is not supported in this browser");
+      }
+      text = await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+    } else {
+      text = new TextDecoder().decode(u8);
+    }
+    const data = JSON.parse(text);
+    const kind = kindOf(data);
+    if (!kind) throw new Error(name + " does not look like a leanprof run, sample, elab, measure, or build-memory report");
+    return { name, kind, data };
+  }
+
+  function renderAll() {
+    if (!loaded.length) {
+      bar.classList.remove("active");
+      frame.classList.remove("active");
+      drop.style.display = "";
+      samples.style.display = "";
+      if (currentUrl) { URL.revokeObjectURL(currentUrl); currentUrl = null; }
+      return;
+    }
+    const reports = [];
+    for (const item of loaded) {
+      const cls = kindClass(item.kind);
+      const same = loaded.filter((x) => kindClass(x.kind) === cls);
+      const role = same.length === 1 ? "only" : same[0] === item ? "base" : "new";
+      const d = item.data;
+      const entry = { path: item.name, kind: item.kind, role, data: d };
+      if (item.kind === "elab") {
+        entry.ranges_total = Array.isArray(d.ranges) ? d.ranges.length : 0;
+        entry.repeated_total = Array.isArray(d.repeated) ? d.repeated.length : 0;
+        entry.constants_total = Array.isArray(d.constants) ? d.constants.length : 0;
+      }
+      reports.push(entry);
+    }
+    const title = "leanprof · " + loaded.map((x) => x.name).join(" vs ");
+    const payload = {
+      project: loaded[0].name.replace(/\.(json|gz)$/gi, "").replace(/\.json$/i, ""),
+      title,
+      threshold: 10,
+      min_ms: 1,
+      reports,
+      sources: {},
+    };
+    const jsonText = JSON.stringify(payload).replace(/</g, "\\u003c");
+    const htmlDoc =
+      "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n" +
+      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" +
+      "<title>" + escapeHtml(title) + "</title>\n<style>\n" + assets.css + "</style>\n</head>\n<body>\n" +
+      "<div id=\"app\"><noscript>This report needs JavaScript.</noscript></div>\n" +
+      "<script id=\"leanprof-data\" type=\"application/json\">" + jsonText + "<\/script>\n" +
+      "<script>\n" + assets.js + "<\/script>\n</body>\n</html>\n";
+
+    if (currentUrl) URL.revokeObjectURL(currentUrl);
+    currentUrl = URL.createObjectURL(new Blob([htmlDoc], { type: "text/html;charset=utf-8" }));
+    frame.src = currentUrl;
+    dlLink.href = currentUrl;
+    tabLink.href = currentUrl;
+    filesEl.textContent = reports.map((r) => r.path + " (" + r.kind + (r.role === "only" ? "" : ", " + r.role) + ")").join(" · ");
+    bar.classList.add("active");
+    frame.classList.add("active");
+    drop.style.display = "none";
+    samples.style.display = "none";
+    statusEl.textContent = "";
+  }
+
+  async function ingestFiles(fileList) {
+    statusEl.textContent = "Loading…";
+    try {
+      for (const f of fileList) {
+        const parsed = await parseBuffer(await f.arrayBuffer(), f.name);
+        const cls = kindClass(parsed.kind);
+        const same = loaded.filter((x) => kindClass(x.kind) === cls);
+        if (same.length >= 2) {
+          // replace the older "new" so dropping again keeps base and updates candidate
+          const idx = loaded.lastIndexOf(same[1]);
+          loaded[idx] = parsed;
+        } else {
+          loaded.push(parsed);
+        }
+      }
+      renderAll();
+    } catch (err) {
+      statusEl.textContent = "Error: " + (err && err.message ? err.message : String(err));
+    }
+  }
+
+  drop.addEventListener("click", () => input.click());
+  drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); } });
+  document.getElementById("v-add").addEventListener("click", () => input.click());
+  document.getElementById("v-reset").addEventListener("click", () => { loaded = []; input.value = ""; statusEl.textContent = ""; renderAll(); });
+  input.addEventListener("change", () => { if (input.files && input.files.length) ingestFiles(input.files); input.value = ""; });
+
+  for (const ev of ["dragenter", "dragover"]) {
+    drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); });
+  }
+  for (const ev of ["dragleave", "drop"]) {
+    drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); });
+  }
+  drop.addEventListener("drop", (e) => {
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) ingestFiles(e.dataTransfer.files);
+  });
+
+  for (const btn of samples.querySelectorAll("button[data-url]")) {
+    btn.addEventListener("click", async () => {
+      const url = btn.getAttribute("data-url");
+      const name = btn.getAttribute("data-name") || url;
+      statusEl.textContent = "Fetching " + name + "…";
+      try {
+        const r = await fetch(url);
+        if (!r.ok) throw new Error("HTTP " + r.status + " fetching " + url);
+        const parsed = await parseBuffer(await r.arrayBuffer(), name);
+        loaded = [parsed];
+        renderAll();
+      } catch (err) {
+        statusEl.textContent = "Error: " + (err && err.message ? err.message : String(err));
+      }
+    });
+  }
+})();
+</script>

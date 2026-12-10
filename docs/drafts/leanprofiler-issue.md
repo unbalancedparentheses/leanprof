@@ -129,7 +129,7 @@ enclosing `bench` span on the parent thread accounts for the extra one in
   siblings in arrays indexed by a key number instead of inside the map.
 
 **Reproduce.** See
-https://github.com/unbalancedparentheses/leanprof/tree/main/bench.
+https://github.com/lambdaclass/leanprof/tree/main/bench.
 
 ```
 cd bench && lake build bench

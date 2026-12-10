@@ -1625,7 +1625,7 @@ static void lpf_self_check(void) {
     lpf_sc_append(lpf_sc_msg, sizeof lpf_sc_msg,
                   leanprof_selfcheck_flags()
                       ? " (leanprof's shims do not cover this Lean version; please report it at "
-                        "https://github.com/unbalancedparentheses/leanprof/issues)"
+                        "https://github.com/lambdaclass/leanprof/issues)"
                       : " (the self-check was compiled without leanprof's copy flags)");
 }
 

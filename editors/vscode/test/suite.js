@@ -21,7 +21,7 @@ async function step(name, f) {
 async function run() {
   const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
   await vscode.workspace.getConfiguration("leanprof").update("path", process.env.LEANPROF, vscode.ConfigurationTarget.Global);
-  const ext = vscode.extensions.getExtension("unbalancedparentheses.leanprof");
+  const ext = vscode.extensions.getExtension("lambdaclass.leanprof");
   assert.ok(ext, "extension found");
 
   await step("the five commands are registered", async () => {

@@ -133,7 +133,7 @@ else
 fi
 
 run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-printf '\n<sub>base %s · head %s · [workflow run](%s) · [leanprof](https://github.com/unbalancedparentheses/leanprof)</sub>\n' \
+printf '\n<sub>base %s · head %s · [workflow run](%s) · [leanprof](https://github.com/lambdaclass/leanprof)</sub>\n' \
   "$(echo "$LP_BASE" | cut -c1-7)" "$(echo "$LP_HEAD" | cut -c1-7)" "$run_url" >> "$report"
 
 cat "$report"

@@ -80,11 +80,11 @@ you are about to tag.
    check the one-command install on a clean machine or account:
 
    ```
-   curl -sSfL https://raw.githubusercontent.com/unbalancedparentheses/leanprof/main/scripts/install.sh | sh
+   curl -sSfL https://raw.githubusercontent.com/lambdaclass/leanprof/main/scripts/install.sh | sh
    leanprof help
    ```
 
-Users of the GitHub Action can then pin it: `uses: unbalancedparentheses/leanprof@v0.2.0`.
+Users of the GitHub Action can then pin it: `uses: lambdaclass/leanprof@v0.2.0`.
 
 If the workflow fails, fix it on `main`, delete the tag
 (`git push origin :refs/tags/v0.2.0 && git tag -d v0.2.0`) and the release

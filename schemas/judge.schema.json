@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/judge.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/judge.schema.json",
   "title": "leanprof judge verdict",
   "description": "KEEP or DISCARD from two measure summaries or one measure-pair session (`leanprof judge --json`). `outcome` says what the verdict means; `worse` holds every reason against, of which `correctness`, `incompatible` and `invalid` are the kinds that are not a measured cost.",
   "type": "object",

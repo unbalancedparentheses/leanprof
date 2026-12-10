@@ -15,7 +15,7 @@ compiler (for the exact commands, which rebuild with probes). Then one
 command:
 
 ```
-curl -sSfL https://raw.githubusercontent.com/unbalancedparentheses/leanprof/main/scripts/install.sh | sh
+curl -sSfL https://raw.githubusercontent.com/lambdaclass/leanprof/main/scripts/install.sh | sh
 ```
 
 When [samply](https://github.com/mstange/samply), the sampler `leanprof
@@ -26,7 +26,7 @@ there is no samply on `PATH`. Without samply everything but `sample` works,
 and `leanprof` with no arguments rebuilds with probes instead.
 
 It puts `leanprof` in `~/.local/bin`: the prebuilt command of the latest
-[release](https://github.com/unbalancedparentheses/leanprof/releases) for
+[release](https://github.com/lambdaclass/leanprof/releases) for
 macOS arm64, macOS x86-64, Linux x86-64 or Linux arm64, checked against the
 release's `SHA256SUMS`, or,
 when there is no release for your platform yet, the command built from
@@ -193,7 +193,7 @@ allocations: not counted (`leanprof run --allocs` counts them, at a cost of abou
 Add the dependency:
 
 ```lean
-require leanprof from git "https://github.com/unbalancedparentheses/leanprof" @ "main"
+require leanprof from git "https://github.com/lambdaclass/leanprof" @ "main"
 ```
 
 Mark code with `profile!` (in a file that is a `module`, so the program does

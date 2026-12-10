@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/elab.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/elab.schema.json",
   "title": "leanprof elab report",
-  "description": "Compile cost per line and declaration (`leanprof elab`). Every cost (`total`, `elab`, `kernel`, `compile`, `lint`, and the `amount` of operations) is in the report's `unit`: nanoseconds (`ns`) or heartbeats (`heartbeats`). Fields named `*_ns` are always nanoseconds. Version 4 (schema version 2) renamed version 3's `total_ns`, `elab_ns`, `kernel_ns`, `compile_ns`, `lint_ns` and top-level `wall_ns`, which held heartbeats in heartbeat mode; leanprof reads version 3 files by renaming them.",
+  "description": "Compile cost per line and declaration (`leanprof elab`). Every cost (`total`, `elab`, `kernel`, `compile`, `lint`, and the `amount` of operations) is in the report's `unit`: nanoseconds (`ns`) or heartbeats (`heartbeats`). Fields named `*_ns` are always nanoseconds. Version 4 (schema version 2) renamed version 3's `total_ns`, `elab_ns`, `kernel_ns`, `compile_ns`, `lint_ns`, top-level `wall_ns` and `two_pass.pass1_ranking`'s `total_ns`, which held heartbeats in heartbeat mode; leanprof reads version 3 files by renaming them.",
   "type": "object",
   "properties": {
     "schema": {
@@ -68,6 +68,11 @@
           "lint": {
             "type": "number",
             "description": "linters, in `unit`"
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "the command's order in its file, for the timeline"
           }
         },
         "required": [
@@ -313,6 +318,91 @@
           "reason",
           "files"
         ]
+      }
+    },
+    "tc_tree": {
+      "description": "Merged type-class synthesis call tree (`Meta.synthInstance` / `.apply`): each node's inclusive cost `v` and failed backtracking cost `fv`, in `unit`. Zero for files whose times are not reported (`times_missing`); `calls` and `fails` are kept.",
+      "type": "object",
+      "required": [
+        "n",
+        "v"
+      ],
+      "properties": {
+        "n": {
+          "type": "string"
+        },
+        "v": {
+          "type": "number",
+          "description": "inclusive cost, in `unit`"
+        },
+        "fv": {
+          "type": "number",
+          "description": "cost of failed attempts, in `unit`"
+        },
+        "calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fails": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "c": {
+          "type": "array"
+        }
+      }
+    },
+    "two_pass": {
+      "description": "Metadata from `--two-pass [N]`: fast compact ranking pass followed by full trace on the top N files.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "pass1_files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pass2_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "pass1_ns": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "wall-clock time of pass 1, always nanoseconds"
+        },
+        "pass2_ns": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "wall-clock time of pass 2, always nanoseconds"
+        },
+        "pass1_ranking": {
+          "type": "array",
+          "description": "pass 1's 20 costliest declarations",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pos": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "total": {
+                "type": "number",
+                "description": "compile cost, in `unit`"
+              }
+            },
+            "required": [
+              "pos",
+              "name",
+              "total"
+            ]
+          }
+        }
       }
     },
     "timing": {

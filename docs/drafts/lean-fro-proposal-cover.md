@@ -11,7 +11,7 @@ RFC issue if they prefer that.*
 
 Hi,
 
-I maintain [leanprof](https://github.com/unbalancedparentheses/leanprof), a
+I maintain [leanprof](https://github.com/lambdaclass/leanprof), a
 profiler for compiled Lean programs. It needs no changes to Lean. It
 recompiles a project's generated C with `-Dlean_array_push=leanprof_array_push`
 (and similar), so copies of non-exclusive values, allocations, task spawns,
@@ -57,10 +57,10 @@ like this, so I don't think it duplicates existing work. If it does, I'd be
 glad to be pointed to it.
 
 If useful, I can share measurements: the benchmark suite in
-[`bench/`](https://github.com/unbalancedparentheses/leanprof/blob/main/bench/RESULTS.md)
+[`bench/`](https://github.com/lambdaclass/leanprof/blob/main/bench/RESULTS.md)
 has the current overhead of the shims, and `--core`'s cost and noise are
 described in
-[the copies guide](https://github.com/unbalancedparentheses/leanprof/blob/main/docs/guide/copies-and-allocations.md#copies-inside-leans-own-libraries---core).
+[the copies guide](https://github.com/lambdaclass/leanprof/blob/main/docs/guide/copies-and-allocations.md#copies-inside-leans-own-libraries---core).
 
 Thanks for reading,
 …

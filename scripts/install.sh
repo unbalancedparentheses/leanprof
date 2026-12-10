@@ -2,7 +2,7 @@
 # Install the leanprof command.
 #
 # One command, no clone needed:
-#   curl -sSfL https://raw.githubusercontent.com/unbalancedparentheses/leanprof/main/scripts/install.sh | sh
+#   curl -sSfL https://raw.githubusercontent.com/lambdaclass/leanprof/main/scripts/install.sh | sh
 # downloads the prebuilt command for this platform (macOS arm64 and x86-64,
 # Linux x86-64 and arm64)
 # from the latest GitHub release, checked against its SHA256SUMS. When there
@@ -27,12 +27,12 @@
 # there is no samply on PATH.
 # Environment: LEANPROF_HOME (default ~/.local/share/leanprof) holds releases,
 # the source checkout and samply; LEANPROF_REPO (default
-# unbalancedparentheses/leanprof); LEANPROF_DOWNLOAD overrides the download
+# lambdaclass/leanprof); LEANPROF_DOWNLOAD overrides the download
 # location (a URL or file:// directory holding the archives and SHA256SUMS),
 # LEANPROF_SAMPLY_DOWNLOAD that of samply's archives.
 set -eu
 
-repo="${LEANPROF_REPO:-unbalancedparentheses/leanprof}"
+repo="${LEANPROF_REPO:-lambdaclass/leanprof}"
 home="${LEANPROF_HOME:-$HOME/.local/share/leanprof}"
 bin="$HOME/.local/bin"
 mode=""

@@ -13,6 +13,7 @@ verbatim both in the document it cites and on the page.
 
 import argparse
 import html
+import json
 import os
 import re
 import shutil
@@ -27,7 +28,8 @@ from pygments.util import ClassNotFound
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "website"
-REPO = "https://github.com/unbalancedparentheses/leanprof"
+REPO = "https://github.com/lambdaclass/leanprof"
+SITE_URL = "https://lambdaclass.github.io/leanprof/"
 BLOB = REPO + "/blob/main/"
 TREE = REPO + "/tree/main/"
 
@@ -242,11 +244,15 @@ def page(out, title, description, body, active=None, body_class=""):
     nav = []
     for section, first in (("Docs", "docs/guide/getting-started.html"),
                            ("Case studies", "docs/case-studies/lean-compiler-backend.html"),
-                           ("Benchmarks", "bench/README.html")):
+                           ("Benchmarks", "bench/README.html"),
+                           ("Mathlib Explorer", "docs/profiles/mathlib-v4.35.0-all/index.html"),
+                           ("Viewer", "viewer/index.html")):
         cur = ' aria-current="true"' if active == section else ""
         nav.append(f'<a href="{up}{first}"{cur}>{section}</a>')
+    canonical_url = SITE_URL + ("" if out == "index.html" else out)
     return (shell.replace("{{title}}", html.escape(title))
             .replace("{{description}}", html.escape(description, quote=True))
+            .replace("{{canonical_url}}", html.escape(canonical_url, quote=True))
             .replace("{{up}}", up)
             .replace("{{nav}}", "\n      ".join(nav))
             .replace("{{body_class}}", body_class)
@@ -441,6 +447,20 @@ def build_landing(outdir):
                             plain(readme_opening(readme)), tpl, body_class="home"))
 
 
+def build_viewer(outdir):
+    out = "viewer/index.html"
+    tpl = (WEB / "templates" / "viewer.html").read_text()
+    assets = {
+        "css": (ROOT / "LeanprofHtml" / "report.css").read_text(),
+        "js": (ROOT / "LeanprofHtml" / "report.js").read_text(),
+    }
+    assets_json = json.dumps(assets, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    body = tpl.replace("{{viewer_assets}}", assets_json)
+    write(outdir, out, page(out, "Report Viewer · leanprof",
+                            "Drag-and-drop client-side viewer for leanprof JSON and .json.gz reports: flame graphs, type-class synthesis trees, build timelines, and diffs.",
+                            body, active="Viewer", body_class="viewer"))
+
+
 def build(outdir):
     if outdir.exists():
         shutil.rmtree(outdir)
@@ -449,6 +469,7 @@ def build(outdir):
         for p in pages:
             build_doc(p, outdir)
     build_landing(outdir)
+    build_viewer(outdir)
     shutil.copytree(ROOT / "docs" / "images", outdir / "docs" / "images")
     # the published profiles: pages made by `leanprof html` and their reports, served as they are
     shutil.copytree(ROOT / "docs" / "profiles", outdir / "docs" / "profiles",
@@ -465,6 +486,7 @@ def build(outdir):
     write(outdir, "404.html", notfound.replace('href="style.css"', 'href="/leanprof/style.css"')
           .replace('href="favicon.svg"', 'href="/leanprof/favicon.svg"')
           .replace('href="docs/', 'href="/leanprof/docs/').replace('href="bench/', 'href="/leanprof/bench/')
+          .replace('href="viewer/', 'href="/leanprof/viewer/')
           .replace('href="index.html"', 'href="/leanprof/"'))
     n = sum(1 for _ in outdir.rglob("*.html"))
     print(f"built {n} pages into {outdir}")

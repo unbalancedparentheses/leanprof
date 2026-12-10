@@ -10,8 +10,8 @@ namespace Tests.BuildMem
 def gib : Nat := 1024 * 1024 * 1024
 
 /-- A module that ran from `a` to `b` (µs) with peak `rss`. -/
-def mod (name : String) (a b rss : Nat) (priv : Option Nat := none) : Module :=
-  { name, file := name ++ ".lean", setup := none,
+def mod (name : String) (a b rss : Nat) (priv : Option Nat := none) (imports : Array String := #[]) : Module :=
+  { name, file := name ++ ".lean", setup := none, imports,
     proc := { startUs := a, stopUs := b, userUs := 0, sysUs := 0, maxrss := rss, priv, privSampled := false,
               exit := 0, signal := 0, cwd := "", leanPath := "", args := #[] } }
 
@@ -78,5 +78,49 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
   check "build-memory: the command during which the peak was reached"
     ((s.peakCommand?.map (·.name)) == some "b" && s.commands[1]!.peakRise == 70 && s.commands[1]!.heartbeats == 60 &&
      s.commands[1]!.growth == -5) ""
+  -- import parsing & build DAG critical path / scaling / DOT / Chrome trace
+  let imps := importsOfSource src
+  check "build-memory: imports parsed from header"
+    (imps == #["Foo.Bar", "Baz", "A b.C"]) s!"{imps}"
+  -- Diamond DAG: Base (10ms, rss 200) -> Heavy (50ms, rss 400) & Light (15ms, rss 100) -> Top (20ms, rss 300)
+  -- Critical path: Base -> Heavy -> Top = 80ms; Light has slack 35ms.
+  -- Touching Base rebuilds 3 downstream modules, rebuildCrit = 80ms, rebuildTotal = 95ms.
+  -- Top also redundantly imports Base (transitive edge Base -> Top should be removed in DOT).
+  let dag := #[
+    mod "Base"  0      10000 200 (some 100) #[],
+    mod "Heavy" 10000  60000 400 (some 200) #["Base"],
+    mod "Light" 10000  25000 100 (some 50)  #["Base"],
+    mod "Top"   60000  80000 300 (some 150) #["Heavy", "Light", "Base"]
+  ]
+  let bt := analyzeTiming dag 4
+  let critNames := bt.critPath.map (dag[·]!.name)
+  check "build-memory: critical path follows longest dependency chain"
+    (critNames == #["Base", "Heavy", "Top"] && bt.critPathUs == 80000 && bt.totalWorkUs == 95000)
+    s!"{critNames} crit={bt.critPathUs} work={bt.totalWorkUs}"
+  check "build-memory: slack is 0 on critical path and positive off it"
+    (bt.perMod[0]!.slackUs == 0 && bt.perMod[1]!.slackUs == 0 && bt.perMod[2]!.slackUs == 35000 && bt.perMod[3]!.slackUs == 0)
+    s!"{bt.perMod.map (·.slackUs)}"
+  check "build-memory: rebuild impact of Base covers all downstream modules"
+    (bt.perMod[0]!.rebuildModules == 3 && bt.perMod[0]!.rebuildCritUs == 80000 && bt.perMod[0]!.rebuildTotalUs == 95000)
+    s!"mods={bt.perMod[0]!.rebuildModules} crit={bt.perMod[0]!.rebuildCritUs} tot={bt.perMod[0]!.rebuildTotalUs}"
+  let sim1 := simulateParallel dag bt.perMod 1
+  let sim2 := simulateParallel dag bt.perMod 2
+  check "build-memory: parallel scaling simulation (-j1 vs -j2)"
+    (sim1.wallUs == 95000 && sim2.wallUs == 80000 && sim1.peakRss == 400 && sim2.peakRss == 500)
+    s!"j1=({sim1.wallUs},{sim1.peakRss}) j2=({sim2.wallUs},{sim2.peakRss})"
+  -- Graph-aware safe jobs: worst-case 2 heaviest are Heavy(400)+Top(300)=700, so under 550 worst-case says j=1;
+  -- in the DAG at most Heavy(400)+Light(100)=500 ever overlap, so even j=4 stays at peak 500!
+  let (jw, _) := safeJobs (dag.map (·.proc.maxrss)) 550 4
+  let (jg, pg) := graphSafeJobs dag bt 550 4
+  check "build-memory: graph-aware safe jobs allows more concurrency when heavy modules are sequential"
+    (jw == 1 && jg == 4 && pg == 500) s!"worst={jw} graph=({jg},{pg})"
+  let tr := chromeTraceJson dag bt
+  let evs := (tr.getObjValAs? (Array Lean.Json) "traceEvents").toOption.getD #[]
+  check "build-memory: Chrome trace exports modules and critical-path flows"
+    (evs.size == 4 + 4) s!"events={evs.size}"
+  let dot := dotGraph dag bt
+  check "build-memory: DOT removes transitive edge Base -> Top"
+    ((dot.splitOn "m0 -> m1").length > 1 && (dot.splitOn "m0 -> m2").length > 1 &&
+     (dot.splitOn "m1 -> m3").length > 1 && (dot.splitOn "m0 -> m3").length == 1) dot
 
 end Tests.BuildMem

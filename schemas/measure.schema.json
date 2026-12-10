@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/measure.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/measure.schema.json",
   "title": "leanprof measure summary",
   "description": "Several runs of an executable with probes in one summary (`leanprof measure`), for `judge`.",
   "type": "object",
@@ -184,6 +184,50 @@
       "anyOf": [
         {
           "$ref": "common.schema.json#/$defs/keyed_counts"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "hardware": {
+      "description": "Linux hardware PMU counts (`perf_event_open`: instructions and cycles), null when unavailable.",
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "instructions_median",
+            "instructions_min",
+            "instructions_max",
+            "instructions_runs"
+          ],
+          "properties": {
+            "instructions_median": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "instructions_min": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "instructions_max": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "instructions_runs": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "cycles_median": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
         },
         {
           "type": "null"

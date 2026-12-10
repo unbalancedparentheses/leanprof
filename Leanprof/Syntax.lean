@@ -83,4 +83,45 @@ def exitPureFor (type : Expr) : Name :=
     catch _ =>
       elabTerm (← `(Leanprof.scope $label fun _ => $(← exprToSyntax e))) expected?
 
+/-! ## `@[profile]` and `profiled def`
+
+Definition-level shorthands that wrap the body of a `def` in `profile!`:
+
+```lean
+@[profile] def work (n : Nat) : Nat := ...
+@[profile "custom"] def ioWork : IO Unit := do ...
+profiled def helper (xs : Array Nat) : Nat := ...
+```
+
+Like `profile!`, they handle both pure and monadic (`IO`, `StateT σ IO`, …)
+definitions, record `file:line`, and compile away under
+`set_option leanprof.enabled false`. -/
+
+macro "@[profile] " "def " id:declId sig:optDeclSig ":=" body:term : command => do
+  let name := id.raw[0].getId.toString
+  `(def $id $sig := profile! $(Syntax.mkStrLit name) $body)
+
+macro "@[profile] " "private " "def " id:declId sig:optDeclSig ":=" body:term : command => do
+  let name := id.raw[0].getId.toString
+  `(private def $id $sig := profile! $(Syntax.mkStrLit name) $body)
+
+macro "@[profile] " "protected " "def " id:declId sig:optDeclSig ":=" body:term : command => do
+  let name := id.raw[0].getId.toString
+  `(protected def $id $sig := profile! $(Syntax.mkStrLit name) $body)
+
+macro "@[profile] " "partial " "def " id:declId sig:optDeclSig ":=" body:term : command => do
+  let name := id.raw[0].getId.toString
+  `(partial def $id $sig := profile! $(Syntax.mkStrLit name) $body)
+
+macro "@[profile " lbl:str "] " "def " id:declId sig:optDeclSig ":=" body:term : command =>
+  `(def $id $sig := profile! $lbl $body)
+
+scoped macro "profiled " "def " id:declId sig:optDeclSig ":=" body:term : command => do
+  let name := id.raw[0].getId.toString
+  `(def $id $sig := profile! $(Syntax.mkStrLit name) $body)
+
+scoped macro "profiled " "partial " "def " id:declId sig:optDeclSig ":=" body:term : command => do
+  let name := id.raw[0].getId.toString
+  `(partial def $id $sig := profile! $(Syntax.mkStrLit name) $body)
+
 end Leanprof

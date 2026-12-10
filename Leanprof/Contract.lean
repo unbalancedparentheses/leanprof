@@ -39,7 +39,8 @@ def withSchema (name : String) (j : Json) (version : Nat := 1) : Json :=
 so that with `--heartbeats` `wall_ns` held 17,233,861,501 heartbeats. Version
 4 (schema version 2) names them without a unit: `total` (the report's, and
 each declaration's and file's), `elab`, `kernel`, `compile`, `lint`; a file's
-`wall_ns` is still the wall-clock time of its Lean process, in nanoseconds.
+`wall_ns` is still the wall-clock time of its Lean process, in nanoseconds,
+and `two_pass`'s `pass1_ns` and `pass2_ns` the wall-clock time of each pass.
 Readers take a report through `upgradeReport`, which reads version 3 too. -/
 
 /-- The elab report's `version` (and its schema's: `elabSchemaVersion`). -/
@@ -74,6 +75,10 @@ def upgradeReport (j : Json) : Except String Json := do
     | _ => x
   -- version 3's top-level `wall_ns` was the report's total, not a wall time
   let j := each "files" (each "scopes" (renameKey j "wall_ns" "total"))
+  -- `--two-pass`'s ranking named its costs `total_ns` too
+  let j := match j.getObjVal? "two_pass" with
+    | .ok tp => j.setObjVal! "two_pass" (each "pass1_ranking" tp)
+    | _ => j
   return (j.setObjVal! "version" (toJson elabReportVersion)).setObjVal! "schema" (schema "elab" elabSchemaVersion)
 
 /-- Read a report (`run`, `sample`, `elab`, ...) from `path`, in the layout readers expect

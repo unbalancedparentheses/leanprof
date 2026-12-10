@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/build-memory.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/build-memory.schema.json",
   "title": "leanprof build-memory report",
   "description": "The peak memory of each module's `lean` process in a real `lake build` (`leanprof build-memory`); docs/guide/reference.md#build-memory-report.",
   "type": "object",
@@ -79,6 +79,84 @@
         }
       }
     },
+    "build_timing": {
+      "type": "object",
+      "properties": {
+        "wall_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_work_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "parallelism": {
+          "type": "number",
+          "minimum": 0
+        },
+        "critical_path_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "critical_path": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "module",
+              "wall_ms",
+              "peak_rss"
+            ],
+            "properties": {
+              "module": {
+                "type": "string"
+              },
+              "wall_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "peak_rss": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "scaling": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "jobs",
+              "wall_ms",
+              "peak_rss"
+            ],
+            "properties": {
+              "jobs": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "wall_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "speedup": {
+                "type": "number",
+                "minimum": 0
+              },
+              "peak_rss": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "peak_private_est": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    },
     "sampled": {
       "anyOf": [
         {
@@ -143,6 +221,14 @@
               "minimum": 0
             },
             "largest_rss_sum": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "graph_safe_jobs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "graph_rss_peak": {
               "type": "integer",
               "minimum": 0
             },
@@ -326,6 +412,31 @@
             "minimum": 0
           },
           "end_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "imports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "slack_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "on_critical_path": {
+            "type": "boolean"
+          },
+          "rebuild_crit_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rebuild_total_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rebuild_modules": {
             "type": "integer",
             "minimum": 0
           }

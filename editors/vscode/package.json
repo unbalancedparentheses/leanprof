@@ -3,15 +3,15 @@
   "displayName": "leanprof",
   "description": "Profile Lean 4 programs and compile times with leanprof from VS Code: run, sample, compile cost of a file, the HTML report and a live view",
   "version": "0.1.0",
-  "publisher": "unbalancedparentheses",
+  "publisher": "lambdaclass",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/unbalancedparentheses/leanprof",
+    "url": "https://github.com/lambdaclass/leanprof",
     "directory": "editors/vscode"
   },
-  "homepage": "https://github.com/unbalancedparentheses/leanprof/blob/main/docs/guide/vscode.md",
-  "bugs": "https://github.com/unbalancedparentheses/leanprof/issues",
+  "homepage": "https://github.com/lambdaclass/leanprof/blob/main/docs/guide/vscode.md",
+  "bugs": "https://github.com/lambdaclass/leanprof/issues",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -100,7 +100,7 @@
     }
   },
   "scripts": {
-    "package": "vsce package --no-dependencies --baseContentUrl https://github.com/unbalancedparentheses/leanprof/blob/HEAD/editors/vscode --baseImagesUrl https://github.com/unbalancedparentheses/leanprof/raw/HEAD/editors/vscode",
+    "package": "vsce package --no-dependencies --baseContentUrl https://github.com/lambdaclass/leanprof/blob/HEAD/editors/vscode --baseImagesUrl https://github.com/lambdaclass/leanprof/raw/HEAD/editors/vscode",
     "test": "node test/run.js"
   },
   "devDependencies": {

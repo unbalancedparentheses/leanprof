@@ -12,11 +12,11 @@ command, so the extension and the command line always agree.
 1. Install the command ([getting started](getting-started.md#install-the-command)):
 
    ```
-   curl -sSfL https://raw.githubusercontent.com/unbalancedparentheses/leanprof/main/scripts/install.sh | sh
+   curl -sSfL https://raw.githubusercontent.com/lambdaclass/leanprof/main/scripts/install.sh | sh
    ```
 
 2. Download `leanprof-X.Y.Z.vsix` from the
-   [latest release](https://github.com/unbalancedparentheses/leanprof/releases/latest)
+   [latest release](https://github.com/lambdaclass/leanprof/releases/latest)
    and install it:
 
    ```

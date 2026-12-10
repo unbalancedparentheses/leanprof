@@ -87,6 +87,8 @@ structure Summary where
   tooSmallRuns : Nat := 0
   /-- where the summary came from (`Contract.provenance`), null when not recorded -/
   provenance : Json := Json.null
+  /-- Linux hardware instruction counts `(median, min, max)`, when recorded by `measure` -/
+  instructions : Option (Float × Float × Float) := none
 
 def num (j : Json) (k : String) : Float :=
   match j.getObjVal? k with
@@ -166,13 +168,20 @@ def Summary.ofJson (j : Json) : Except String Summary := do
   let machine := field "machine"
   let overloaded : Bool ← if machine == Json.null then pure false else need machine "machine." "overloaded"
   let core : Bool ← if field "core" == Json.null then pure false else need j "" "core"
+  let hw := field "hardware"
+  let instructions : Option (Float × Float × Float) :=
+    if hw == Json.null then none
+    else match hw.getObjValAs? Float "instructions_median", hw.getObjValAs? Float "instructions_min",
+               hw.getObjValAs? Float "instructions_max" with
+      | .ok med, .ok mn, .ok mx => if med > 0 then some (med, mn, mx) else none
+      | _, _, _ => none
   return {
     command := toJson command, scope := str j "scope", exitCode
     outputSource, outputHash, outputStable, median, min, max, copies, copiesMin, copiesMax, selfCheckWarning,
     sites, calls, allocs, allocSites, heartbeats,
     heartbeatsComplete := (j.getObjValAs? Bool "heartbeats_complete").toOption.getD true,
     overloaded, loadAvg := (machine.getObjValAs? Float "load_avg_1m").toOption, core, tooSmallRuns,
-    provenance := field "provenance" }
+    provenance := field "provenance", instructions }
 
 /-- The verdict and its reasons. -/
 structure Verdict where
@@ -339,6 +348,12 @@ def judge (b n : Summary) (minChange : Float := 1) (judgeTime : Bool := true) (a
     coverage := coverage.push "compile heartbeats measured in only one summary, so they cannot be compared"
   -- calls: exact, but restructuring code changes them legitimately
   notes := notes ++ siteChanges "calls" b.calls n.calls
+  -- Linux hardware instructions: reported as diagnostic note in summary mode (summary
+  -- runs can be as few as 2 without a confidence interval; paired mode judges them with
+  -- a 95% sequential sign-test interval).
+  if let (some (bmed, _, _), some (nmed, _, _)) := (b.instructions, n.instructions) then
+    let ipct := if bmed > 0 then (nmed - bmed) / bmed * 100 else 0
+    notes := notes.push s!"instructions: median {groupDigits bmed.round.toUInt64.toNat} -> {groupDigits nmed.round.toUInt64.toNat} ({if ipct > 0 then "+" else ""}{fmt2 ipct}%)"
   -- time: only when the runs do not overlap and the median moved by at
   -- least minChange percent, and never on an overloaded machine
   let pct := if b.median > 0 then (n.median - b.median) / b.median * 100 else 0
@@ -533,10 +548,13 @@ def judgePaired (j : Json) (minChange : Float := 1) (allowOverloaded : Bool := f
   let mut better : Array String := #[]
   let mut notes : Array String := #["plain binaries: copies, allocations and compile heartbeats were not measured"]
   let mut changes : Array Float := #[]
+  let mut insChanges : Array Float := #[]
+  let mut allHaveIns := true
   let mut correctness : Array String := #[]
   let mut expected : Option (String × String × String) := none
   for i in [:runs] do
     let mut times : Array Nat := #[]
+    let mut instrs : Array Nat := #[]
     for offset in [:2] do
       let row := samples[2 * i + offset]!
       let side := if (i + offset) % 2 == 0 then "base" else "candidate"
@@ -545,6 +563,9 @@ def judgePaired (j : Json) (minChange : Float := 1) (allowOverloaded : Bool := f
       let elapsed ← row.getObjValAs? Nat "time_ns"
       unless elapsed > 0 && elapsed ≤ 18446744073709551615 do throw "invalid paired duration"
       times := times.push elapsed
+      match (row.getObjValAs? Nat "instructions").toOption with
+      | some ins => if ins > 0 then instrs := instrs.push ins else allHaveIns := false
+      | none => allHaveIns := false
       let code ← row.getObjValAs? Nat "exit_code"
       if code != 0 then correctness := correctness.push s!"pair {i}, {side}: exit code {code}"
       unless ← row.getObjValAs? Bool "output_present" do
@@ -559,12 +580,14 @@ def judgePaired (j : Json) (minChange : Float := 1) (allowOverloaded : Bool := f
       else expected := some signature
     let (base, candidate) := if i % 2 == 0 then (times[0]!, times[1]!) else (times[1]!, times[0]!)
     changes := changes.push ((candidate.toFloat / base.toFloat - 1) * 100)
+    if allHaveIns && instrs.size == 2 then
+      let (bi, ci) := if i % 2 == 0 then (instrs[0]!, instrs[1]!) else (instrs[1]!, instrs[0]!)
+      insChanges := insChanges.push ((ci.toFloat / bi.toFloat - 1) * 100)
   worse := worse ++ correctness
   let some (lo, hi) := seqInterval (seqBounds design).1 changes
     | throw "not enough pairs for a 95% median interval"
   let sorted := changes.qsort (· < ·)
   let med := if runs % 2 == 1 then sorted[runs / 2]! else (sorted[runs / 2 - 1]! + sorted[runs / 2]!) / 2
-  -- repetitions the program ran per run (`Leanprof.bench` under `--repeat`)
   -- repetitions the program ran per run (`--repeat`), and which one counts
   let nrep := samples.foldl (fun m r => Nat.max m ((r.getObjValAs? (Array Nat) "reps_ns").toOption.map (·.size) |>.getD 1)) 1
   let stat := if str j "repeat_statistic" == "median" then "median" else "fastest"
@@ -588,8 +611,22 @@ def judgePaired (j : Json) (minChange : Float := 1) (allowOverloaded : Bool := f
     | .unsettled =>
       notes := notes.push (description ++ s!" (inconclusive at --min-change {fmt2 minChange}%)")
       unsettled := true
+  -- Paired Linux hardware instructions (deterministic across load): always reported when
+  -- present; for whole-process runs, settles an overloaded or inconclusive time verdict.
+  if allHaveIns && insChanges.size == runs then
+    if let some (ilo, ihi) := seqInterval (seqBounds design).1 insChanges then
+      let isorted := insChanges.qsort (· < ·)
+      let imed := if runs % 2 == 1 then isorted[runs / 2]! else (isorted[runs / 2 - 1]! + isorted[runs / 2]!) / 2
+      let idesc := s!"paired instructions: median change {fmt2 imed}%, 95% median interval [{fmt2 ilo}%, {fmt2 ihi}%] ({how})"
+      if scope.isEmpty && unsettled then
+        match timeCall ilo ihi minChange with
+        | .faster => better := better.push idesc; unsettled := false
+        | .slower => worse := worse.push idesc; unsettled := false
+        | _ => notes := notes.push idesc
+      else
+        notes := notes.push idesc
   return { keep := worse.isEmpty && !better.isEmpty, worse, better, notes, unsettled, correctness,
-           overloaded := overloaded && !allowOverloaded }
+           overloaded := overloaded && !allowOverloaded && unsettled }
 
 /-- What the verdict means (`Contract.Outcome`): the first that applies of
 incompatible sides, an unusable measurement, changed behaviour, a cost that

@@ -53,7 +53,7 @@ its argument isn't exclusive it copies the array before pushing.
 
 ## Seeing it: `leanprof run`
 
-[leanprof](https://github.com/unbalancedparentheses/leanprof) builds a Lake
+[leanprof](https://github.com/lambdaclass/leanprof) builds a Lake
 executable with the runtime's copy paths redirected to its own shims
 (`-Dlean_array_push=leanprof_array_push` and similar). The project doesn't
 change, and the normal build is put back afterwards. It then runs the
@@ -231,7 +231,7 @@ does this per pull request with no baseline to keep. It profiles the base
 and head commits on the same runner and comments the difference:
 
 ```yaml
-- uses: unbalancedparentheses/leanprof@main
+- uses: lambdaclass/leanprof@main
   with:
     executable: myapp
     args: bench-input --size 1000
@@ -267,7 +267,7 @@ leanprof works on Lean 4.34 and later, and is tested on 4.34.1 and 4.35.0 on
 macOS arm64 and Linux x86-64. It's early. To try it on your own project:
 
 ```
-git clone https://github.com/unbalancedparentheses/leanprof
+git clone https://github.com/lambdaclass/leanprof
 sh leanprof/scripts/install.sh
 cd your-project && leanprof run yourapp -- args && leanprof explain
 ```

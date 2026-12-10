@@ -151,6 +151,8 @@ structure Module where
   file : String
   setup : Option String
   proc : Proc
+  /-- direct imports read from the module's header -/
+  imports : Array String := #[]
   /-- the peak of `lean` on the module's header alone -/
   importRss : Option Nat := none
   importPriv : Option Nat := none
@@ -179,29 +181,16 @@ def setupName (setup : String) : IO (Option String) := do
     return (j.getObjValAs? String "name").toOption
   catch _ => return none
 
-/-- The modules among the records: processes that compiled a `.lean` file. -/
-def modulesOf (procs : Array Proc) : IO (Array Module) := do
-  let mut out := #[]
-  for p in procs do
-    let some file := sourceOf p.args | continue
-    -- the build's own `lean` runs write an `.olean`; others (`lean --run`) are left out
-    if (argAfter p.args "-o").isNone then continue
-    let setup := argAfter p.args "--setup"
-    let name ← match setup with
-      | some s => pure ((← setupName s).getD (moduleOfPath p.cwd file))
-      | none => pure (moduleOfPath p.cwd file)
-    out := out.push { name, file, setup, proc := p }
-  return out
-
 /-! ## The header alone -/
 
 /-- The module's header: everything before its first command (`module`, `prelude`
-and `import` lines, with their comments). -/
-def headerText (src : String) : String := Id.run do
+and `import` lines, with their comments), together with the module names it imports. -/
+def headerAndImports (src : String) : String × Array String := Id.run do
   let cs := src.toList.toArray
   let n := cs.size
   let mut i := 0
   let mut stop := 0
+  let mut imps : Array String := #[]
   -- after `import` (and `all`), a module name is expected
   let mut wantName := false
   while i < n do
@@ -230,6 +219,7 @@ def headerText (src : String) : String := Id.run do
     if wantName && w != "all" then
       wantName := false
       stop := i
+      imps := imps.push ((w.replace "«" "").replace "»" "")
     else if w == "import" || w == "all" then
       wantName := true
     else if w == "module" || w == "prelude" then
@@ -237,7 +227,30 @@ def headerText (src : String) : String := Id.run do
     else if w == "public" || w == "meta" || w == "private" then
       pure ()
     else break
-  return String.ofList (cs.extract 0 stop).toList
+  return (String.ofList (cs.extract 0 stop).toList, imps)
+
+/-- The module's header: everything before its first command (`module`, `prelude`
+and `import` lines, with their comments). -/
+def headerText (src : String) : String := (headerAndImports src).1
+
+/-- Direct imports parsed from a module's source header. -/
+def importsOfSource (src : String) : Array String := (headerAndImports src).2
+
+/-- The modules among the records: processes that compiled a `.lean` file. -/
+def modulesOf (procs : Array Proc) : IO (Array Module) := do
+  let mut out := #[]
+  for p in procs do
+    let some file := sourceOf p.args | continue
+    -- the build's own `lean` runs write an `.olean`; others (`lean --run`) are left out
+    if (argAfter p.args "-o").isNone then continue
+    let setup := argAfter p.args "--setup"
+    let name ← match setup with
+      | some s => pure ((← setupName s).getD (moduleOfPath p.cwd file))
+      | none => pure (moduleOfPath p.cwd file)
+    let src ← try IO.FS.readFile file catch _ => pure ""
+    let imports := importsOfSource src
+    out := out.push { name, file, setup, proc := p, imports }
+  return out
 
 /-! ## Running the build -/
 
@@ -357,6 +370,362 @@ def safeJobs (peaks : Array Nat) (limit maxJobs : Nat) (base : Nat := 0) : Nat �
     j := j + 1
   return (j, sum)
 
+/-! ## Build-graph critical path, rebuild impact & parallel scaling -/
+
+/-- Simulated parallel build at `jobs` concurrent workers. -/
+structure ScalePoint where
+  jobs : Nat
+  wallUs : Nat
+  peakRss : Nat
+  peakPrivEst : Nat
+  deriving Inhabited
+
+/-- Per-module scheduling metrics over the compiled build DAG. -/
+structure ModTiming where
+  /-- Direct imports that were also compiled in this build (module indices). -/
+  deps : Array Nat := #[]
+  /-- Direct dependents in this build (module indices). -/
+  rdeps : Array Nat := #[]
+  earliestFinishUs : Nat := 0
+  slackUs : Nat := 0
+  onCriticalPath : Bool := false
+  /-- Longest dependency chain starting at this module (minimum rebuild wall time if edited). -/
+  rebuildCritUs : Nat := 0
+  /-- Total work of this module and all its transitive dependents in the build. -/
+  rebuildTotalUs : Nat := 0
+  /-- Number of downstream modules rebuilt if this module changes. -/
+  rebuildModules : Nat := 0
+  deriving Inhabited
+
+/-- Whole-build timing analysis computed from the wrapper records and module import graph. -/
+structure BuildTiming where
+  /-- Measured wall span of the build (earliest `lean` start to latest `lean` stop). -/
+  wallUs : Nat := 0
+  /-- Sum of all modules' wall times (total serial work). -/
+  totalWorkUs : Nat := 0
+  /-- Measured critical-path duration (minimum possible wall time at unlimited parallelism). -/
+  critPathUs : Nat := 0
+  /-- Indices of modules along the critical path, from root import to leaf target. -/
+  critPath : Array Nat := #[]
+  /-- Per-module timing metrics, indexed identically to the input `ms`. -/
+  perMod : Array ModTiming := #[]
+  /-- Simulated wall time and peak memory across worker counts. -/
+  scaling : Array ScalePoint := #[]
+  deriving Inhabited
+
+/-- Simulate a greedy critical-path-first parallel build of `ms` with at most `maxWorkers`
+concurrent `lean` processes. Returns simulated wall time, peak concurrent RSS, and peak
+estimated private+shared memory. -/
+def simulateParallel (ms : Array Module) (perMod : Array ModTiming) (maxWorkers : Nat) : ScalePoint := Id.run do
+  let n := ms.size
+  if n == 0 || maxWorkers == 0 then return { jobs := maxWorkers, wallUs := 0, peakRss := 0, peakPrivEst := 0 }
+  let mut remainingDeps : Array Nat := perMod.map (·.deps.size)
+  let mut ready : Array Nat := #[]
+  for i in [0:n] do
+    if remainingDeps[i]! == 0 then ready := ready.push i
+  -- running: (finishUs, modIdx)
+  let mut running : Array (Nat × Nat) := #[]
+  let mut done := 0
+  let mut now := 0
+  let mut peakRss := 0
+  let mut peakPrivEst := 0
+  let mut guardSteps := 0
+  let maxSteps := n * 4 + 16
+  while done < n && guardSteps < maxSteps do
+    guardSteps := guardSteps + 1
+    -- Prioritize modules with the longest downstream critical chain (Hu's / CP-first list scheduling)
+    ready := ready.qsort fun a b =>
+      let pa := perMod[a]!.rebuildCritUs
+      let pb := perMod[b]!.rebuildCritUs
+      pa > pb || (pa == pb && ms[a]!.wallUs > ms[b]!.wallUs)
+    while running.size < maxWorkers && !ready.isEmpty do
+      let idx := ready[0]!
+      ready := ready.extract 1 ready.size
+      let dur := max 1 ms[idx]!.wallUs
+      running := running.push (now + dur, idx)
+    if running.isEmpty then
+      -- Defensive fallback if a cycle left unscheduled nodes
+      for i in [0:n] do
+        if remainingDeps[i]! > 0 then
+          remainingDeps := remainingDeps.set! i 0
+          ready := ready.push i
+          break
+      if ready.isEmpty then break
+      continue
+    -- Record concurrent memory right after launching all ready jobs at `now`
+    let mut curRss := 0
+    let mut curPriv := 0
+    let mut curShared := 0
+    for (_, idx) in running do
+      let m := ms[idx]!
+      curRss := curRss + m.proc.maxrss
+      curPriv := curPriv + m.proc.priv.getD 0
+      curShared := max curShared m.shared
+    peakRss := max peakRss curRss
+    peakPrivEst := max peakPrivEst (curPriv + curShared)
+    -- Advance to the earliest finishing job
+    let mut nextT := running[0]!.1
+    for (t, _) in running do
+      if t < nextT then nextT := t
+    now := nextT
+    let mut stillRunning : Array (Nat × Nat) := #[]
+    for (t, idx) in running do
+      if t ≤ now then
+        done := done + 1
+        for u in perMod[idx]!.rdeps do
+          let r := remainingDeps[u]!
+          if r > 0 then
+            let r' := r - 1
+            remainingDeps := remainingDeps.set! u r'
+            if r' == 0 then ready := ready.push u
+      else
+        stillRunning := stillRunning.push (t, idx)
+    running := stillRunning
+  return { jobs := maxWorkers, wallUs := now, peakRss, peakPrivEst }
+
+/-- Analyse the build DAG: critical path, slack, rebuild impact and parallel scaling. -/
+def analyzeTiming (ms : Array Module) (ncpu : Nat) : BuildTiming := Id.run do
+  let n := ms.size
+  if n == 0 then return {}
+  let mut idxOf : Std.HashMap String Nat := {}
+  for i in [0:n] do
+    idxOf := idxOf.insert ms[i]!.name i
+  let mut deps : Array (Array Nat) := Array.replicate n #[]
+  let mut rdeps : Array (Array Nat) := Array.replicate n #[]
+  let mut indeg : Array Nat := Array.replicate n 0
+  for i in [0:n] do
+    let mut seen : Std.HashSet Nat := {}
+    let mut ds : Array Nat := #[]
+    for imp in ms[i]!.imports do
+      if let some d := idxOf.get? imp then
+        if d != i && !seen.contains d then
+          seen := seen.insert d
+          ds := ds.push d
+          rdeps := rdeps.modify d (·.push i)
+    deps := deps.set! i ds
+    indeg := indeg.set! i ds.size
+  -- Topological order (Kahn's algorithm; any cycle nodes appended at the end)
+  let mut q : Array Nat := #[]
+  for i in [0:n] do
+    if indeg[i]! == 0 then q := q.push i
+  let mut topo : Array Nat := #[]
+  let mut qHead := 0
+  while qHead < q.size do
+    let u := q[qHead]!
+    qHead := qHead + 1
+    topo := topo.push u
+    for v in rdeps[u]! do
+      let d := indeg[v]! - 1
+      indeg := indeg.set! v d
+      if d == 0 then q := q.push v
+  if topo.size < n then
+    let mut inTopo : Array Bool := Array.replicate n false
+    for u in topo do inTopo := inTopo.set! u true
+    for i in [0:n] do
+      if !inTopo[i]! then topo := topo.push i
+  -- Forward DP: earliest finish and predecessor along longest chain
+  let mut ef : Array Nat := Array.replicate n 0
+  let mut pred : Array (Option Nat) := Array.replicate n none
+  for u in topo do
+    let mut bestD := 0
+    let mut bestP : Option Nat := none
+    for d in deps[u]! do
+      if ef[d]! > bestD || (bestD == 0 && bestP.isNone && ef[d]! ≥ bestD) then
+        bestD := ef[d]!
+        bestP := some d
+    ef := ef.set! u (bestD + ms[u]!.wallUs)
+    pred := pred.set! u bestP
+  let mut critEnd := 0
+  let mut critTotal := 0
+  for i in [0:n] do
+    if ef[i]! > critTotal then
+      critTotal := ef[i]!
+      critEnd := i
+  -- Reconstruct critical path
+  let mut critRev : Array Nat := #[]
+  let mut onCrit : Array Bool := Array.replicate n false
+  let mut cur : Option Nat := some critEnd
+  let mut steps := 0
+  while cur.isSome && steps ≤ n do
+    steps := steps + 1
+    let u := cur.get!
+    if onCrit[u]! then break
+    onCrit := onCrit.set! u true
+    critRev := critRev.push u
+    cur := pred[u]!
+  let critPath := critRev.reverse
+  -- Backward DP: latest finish (for slack) and longest downstream chain (for rebuild critical path)
+  let mut lf : Array Nat := Array.replicate n critTotal
+  let mut downCrit : Array Nat := Array.replicate n 0
+  for k in [0:topo.size] do
+    let u := topo[topo.size - 1 - k]!
+    let mut minStart := critTotal
+    let mut maxDown := 0
+    for v in rdeps[u]! do
+      let vs := lf[v]! - ms[v]!.wallUs
+      if vs < minStart then minStart := vs
+      if downCrit[v]! > maxDown then maxDown := downCrit[v]!
+    lf := lf.set! u minStart
+    downCrit := downCrit.set! u (ms[u]!.wallUs + maxDown)
+  -- Per-module transitive rebuild totals (BFS/DFS on rdeps per node)
+  let mut perMod : Array ModTiming := Array.replicate n {}
+  for i in [0:n] do
+    let mut visited : Array Bool := Array.replicate n false
+    let mut stack : Array Nat := #[i]
+    visited := visited.set! i true
+    let mut totalW := 0
+    let mut cnt := 0
+    while !stack.isEmpty do
+      let u := stack.back!
+      stack := stack.pop
+      totalW := totalW + ms[u]!.wallUs
+      cnt := cnt + 1
+      for v in rdeps[u]! do
+        if !visited[v]! then
+          visited := visited.set! v true
+          stack := stack.push v
+    let slack := lf[i]! - ef[i]!
+    perMod := perMod.set! i {
+      deps := deps[i]!, rdeps := rdeps[i]!, earliestFinishUs := ef[i]!, slackUs := slack,
+      onCriticalPath := onCrit[i]!, rebuildCritUs := downCrit[i]!,
+      rebuildTotalUs := totalW, rebuildModules := cnt - 1 }
+  -- Wall span and total work
+  let mut minStart := ms[0]!.proc.startUs
+  let mut maxStop := ms[0]!.proc.stopUs
+  let mut totalWork := 0
+  for m in ms do
+    if m.proc.startUs < minStart then minStart := m.proc.startUs
+    if m.proc.stopUs > maxStop then maxStop := m.proc.stopUs
+    totalWork := totalWork + m.wallUs
+  -- Scaling simulation for representative worker counts
+  let mut candJobs : Array Nat := #[1, 2, 4, 8, 16, ncpu, n]
+  candJobs := candJobs.filter fun j => j ≥ 1 && j ≤ max 1 (min (max ncpu 1) n)
+  -- Also include `n` (unlimited parallelism) if larger than ncpu
+  if n > max ncpu 1 then candJobs := candJobs.push n
+  let mut uniqJobs : Array Nat := #[]
+  for j in candJobs.qsort (· < ·) do
+    if !uniqJobs.contains j then uniqJobs := uniqJobs.push j
+  let scaling := uniqJobs.map (simulateParallel ms perMod)
+  return { wallUs := maxStop - minStart, totalWorkUs := totalWork, critPathUs := critTotal,
+           critPath, perMod, scaling }
+
+/-- Graph-aware safe jobs under `limit`: the largest `j ≤ min ncpu ms.size` whose simulated
+DAG execution keeps peak concurrent RSS (or private+shared when `usePriv`) within `limit`. -/
+def graphSafeJobs (ms : Array Module) (t : BuildTiming) (limit maxJobs : Nat) (usePriv : Bool := false) : Nat × Nat := Id.run do
+  let upper := min maxJobs ms.size
+  if upper == 0 then return (0, 0)
+  let mut bestJ := 0
+  let mut bestPeak := 0
+  for j in [1:upper + 1] do
+    let sp := simulateParallel ms t.perMod j
+    let pk := if usePriv then sp.peakPrivEst else sp.peakRss
+    if pk ≤ limit then
+      bestJ := j
+      bestPeak := pk
+    else
+      break
+  return (bestJ, bestPeak)
+
+def optJson (v : Option Nat) : Json := match v with | some n => toJson n | none => Json.null
+
+/-- Export the build as a Chrome Trace / Perfetto JSON timeline (`--trace FILE`), packing
+concurrent module compilations onto non-overlapping lanes and linking the critical path. -/
+def chromeTraceJson (ms : Array Module) (t : BuildTiming) : Json := Id.run do
+  if ms.isEmpty then return Json.mkObj [("traceEvents", Json.arr #[])]
+  let mut t0 := ms[0]!.proc.startUs
+  for m in ms do if m.proc.startUs < t0 then t0 := m.proc.startUs
+  -- Sort indices by start time to assign non-overlapping lanes (tids)
+  let order := (Array.range ms.size).qsort fun a b =>
+    ms[a]!.proc.startUs < ms[b]!.proc.startUs ||
+    (ms[a]!.proc.startUs == ms[b]!.proc.startUs && ms[a]!.proc.stopUs > ms[b]!.proc.stopUs)
+  let mut laneEnd : Array Nat := #[]
+  let mut laneOf : Array Nat := Array.replicate ms.size 0
+  let mut events : Array Json := #[]
+  for idx in order do
+    let m := ms[idx]!
+    let mut lane := laneEnd.size
+    for l in [0:laneEnd.size] do
+      if laneEnd[l]! ≤ m.proc.startUs then lane := l; break
+    if lane == laneEnd.size then laneEnd := laneEnd.push m.proc.stopUs
+    else laneEnd := laneEnd.set! lane m.proc.stopUs
+    laneOf := laneOf.set! idx lane
+    let mt := t.perMod[idx]?.getD {}
+    events := events.push (Json.mkObj [
+      ("name", Json.str m.name),
+      ("cat", Json.str (if mt.onCriticalPath then "critical" else "build")),
+      ("ph", Json.str "X"),
+      ("ts", toJson (m.proc.startUs - t0)),
+      ("dur", toJson m.wallUs),
+      ("pid", toJson (1 : Nat)),
+      ("tid", toJson (lane + 1)),
+      ("args", Json.mkObj [
+        ("file", Json.str m.file),
+        ("wall_ms", toJson (m.wallUs / 1000)),
+        ("cpu_ms", toJson ((m.proc.userUs + m.proc.sysUs) / 1000)),
+        ("peak_rss", toJson m.proc.maxrss),
+        ("private_peak", optJson m.proc.priv),
+        ("slack_ms", toJson (mt.slackUs / 1000)),
+        ("on_critical_path", Json.bool mt.onCriticalPath),
+        ("rebuild_modules", toJson mt.rebuildModules)])])
+  -- Flow arrows along the critical path
+  for k in [0:t.critPath.size - 1] do
+    let u := t.critPath[k]!
+    let v := t.critPath[k + 1]!
+    let mu := ms[u]!
+    let mv := ms[v]!
+    let fid := k + 1
+    events := events.push (Json.mkObj [
+      ("name", Json.str "critical-path"), ("cat", Json.str "critical"), ("ph", Json.str "s"),
+      ("id", toJson fid), ("pid", toJson (1 : Nat)), ("tid", toJson (laneOf[u]! + 1)),
+      ("ts", toJson (mu.proc.stopUs - t0))])
+    events := events.push (Json.mkObj [
+      ("name", Json.str "critical-path"), ("cat", Json.str "critical"), ("ph", Json.str "f"),
+      ("bp", Json.str "e"), ("id", toJson fid), ("pid", toJson (1 : Nat)), ("tid", toJson (laneOf[v]! + 1)),
+      ("ts", toJson (mv.proc.startUs - t0))])
+  return Json.mkObj [("traceEvents", Json.arr events)]
+
+/-- Export the build dependency graph as Graphviz DOT (`--dot FILE`) with transitive edge
+reduction (`tred`), coloring critical-path modules and edges. -/
+def dotGraph (ms : Array Module) (t : BuildTiming) : String := Id.run do
+  let n := ms.size
+  let mut lines := #["digraph lake_build {", "  rankdir=LR;", "  node [shape=box, fontname=\"Helvetica\"];"]
+  let esc (s : String) := (s.replace "\\" "\\\\").replace "\"" "\\\""
+  -- Critical path edge set
+  let mut critEdges : Std.HashSet (Nat × Nat) := {}
+  for k in [0:t.critPath.size - 1] do
+    critEdges := critEdges.insert (t.critPath[k]!, t.critPath[k + 1]!)
+  for i in [0:n] do
+    let m := ms[i]!
+    let mt := t.perMod[i]?.getD {}
+    let lbl := s!"{esc m.name}\\n{fmtSecs m.wallUs} · {fmtBytes m.proc.maxrss}"
+    let style := if mt.onCriticalPath then ", style=filled, fillcolor=\"#fde2e2\", color=\"#c92a2a\", penwidth=2" else ""
+    lines := lines.push s!"  m{i} [label=\"{lbl}\"{style}];"
+  -- Transitive reduction: keep edge d -> u iff u is not reachable from d via another neighbor of d
+  for u in [0:n] do
+    let ds := (t.perMod[u]?.getD {}).deps
+    for d in ds do
+      -- Check if u is reachable from any other w in rdeps[d] (w != u)
+      let mut redundant := false
+      let mut visited : Array Bool := Array.replicate n false
+      let mut stack : Array Nat := #[]
+      for w in (t.perMod[d]?.getD {}).rdeps do
+        if w != u then
+          visited := visited.set! w true
+          stack := stack.push w
+      while !stack.isEmpty && !redundant do
+        let cur := stack.back!
+        stack := stack.pop
+        if cur == u then redundant := true; break
+        for nxt in (t.perMod[cur]?.getD {}).rdeps do
+          if !visited[nxt]! then
+            visited := visited.set! nxt true
+            stack := stack.push nxt
+      if !redundant then
+        let style := if critEdges.contains (d, u) then " [color=\"#c92a2a\", penwidth=2]" else ""
+        lines := lines.push s!"  m{d} -> m{u}{style};"
+  lines := lines.push "}"
+  return "\n".intercalate lines.toList ++ "\n"
+
 /-! ## Memory per command -/
 
 /-- One command of a serial elaboration (`leanprof-elab-driver --memory`). -/
@@ -450,11 +819,15 @@ structure Opts where
   sample : Bool := true
   /-- analyse an existing wrapper log instead of building -/
   log : Option String := none
+  /-- write a Perfetto / Chrome trace timeline of the build -/
+  trace : Option String := none
+  /-- write a transitively-reduced Graphviz DOT dependency graph of the build -/
+  dot : Option String := none
   targets : Array String := #[]
 
 def usage : String :=
   "usage: leanprof build-memory [--mem-limit SIZE] [--max-memory SIZE] [--jobs N] [--clean] [--no-imports] " ++
-  "[--decls N] [--top N] [--out FILE] [--no-sample] [--log FILE] [FILE.lean...] [-- LAKE-TARGETS...]"
+  "[--decls N] [--top N] [--out FILE] [--trace FILE] [--dot FILE] [--no-sample] [--log FILE] [FILE.lean...] [-- LAKE-TARGETS...]"
 
 partial def parseOpts (o : Opts) : List String → Except String Opts
   | [] => .ok o
@@ -478,6 +851,8 @@ partial def parseOpts (o : Opts) : List String → Except String Opts
     | none => .error s!"not a number: {v}"
   | "--out" :: f :: r => parseOpts { o with out := f } r
   | "--log" :: f :: r => parseOpts { o with log := some f } r
+  | "--trace" :: f :: r => parseOpts { o with trace := some f } r
+  | "--dot" :: f :: r => parseOpts { o with dot := some f } r
   | "--" :: r => .ok { o with targets := o.targets ++ r.toArray }
   | f :: r =>
     if f.startsWith "-" then .error s!"unknown option {f}\n{usage}"
@@ -528,15 +903,20 @@ def platformName : String :=
 def privName : String :=
   if System.Platform.isOSX then "footprint" else "anonymous"
 
-def optJson (v : Option Nat) : Json := match v with | some n => toJson n | none => Json.null
-
-def moduleJson (m : Module) : Json :=
+def moduleJson (ms : Array Module) (m : Module) (mt : ModTiming) : Json :=
+  let depNames := mt.deps.map (ms[·]!.name)
   Json.mkObj [("module", Json.str m.name), ("file", Json.str m.file), ("peak_rss", toJson m.proc.maxrss),
     ("private_peak", optJson m.proc.priv), ("private_sampled", Json.bool m.proc.privSampled),
     ("imports_rss", optJson m.importRss), ("imports_private", optJson m.importPriv),
     ("own_rss", optJson m.ownRss), ("own_private", optJson m.ownPriv),
     ("wall_ms", toJson (m.wallUs / 1000)), ("cpu_ms", toJson ((m.proc.userUs + m.proc.sysUs) / 1000)),
-    ("exit", toJson m.proc.exit), ("start_ms", toJson (m.proc.startUs / 1000)), ("end_ms", toJson (m.proc.stopUs / 1000))]
+    ("exit", toJson m.proc.exit), ("start_ms", toJson (m.proc.startUs / 1000)), ("end_ms", toJson (m.proc.stopUs / 1000)),
+    ("imports", Json.arr (depNames.map Json.str)),
+    ("slack_ms", toJson (mt.slackUs / 1000)),
+    ("on_critical_path", Json.bool mt.onCriticalPath),
+    ("rebuild_crit_ms", toJson (mt.rebuildCritUs / 1000)),
+    ("rebuild_total_ms", toJson (mt.rebuildTotalUs / 1000)),
+    ("rebuild_modules", toJson mt.rebuildModules)]
 
 def commandJson (c : Command) : Json :=
   Json.mkObj [("line", toJson c.line), ("end_line", toJson c.endLine), ("name", Json.str c.name),
@@ -576,8 +956,9 @@ structure Result where
 def listNames (names : Array String) : String :=
   s!"{", ".intercalate (names.toList.take 6)}{if names.size > 6 then s!", and {names.size - 6} more" else ""}"
 
-def report (o : Opts) (r : Result) (ncpu : Nat) : String × Json × Bool := Id.run do
+def report (o : Opts) (r : Result) (ncpu : Nat) : String × Json × Bool × BuildTiming := Id.run do
   let ms := r.modules.qsort (fun a b => a.proc.maxrss > b.proc.maxrss)
+  let timing := analyzeTiming ms ncpu
   let (concPeak, concSet, most) := concurrentPeak ms
   let hasPriv := ms.any (·.proc.priv.isSome)
   let sampledPriv := ms.any (·.proc.privSampled)
@@ -602,6 +983,32 @@ def report (o : Opts) (r : Result) (ncpu : Nat) : String × Json × Bool := Id.r
     if ms.any (·.importRss.isSome) then
       out := out.push "  imports: the peak of `lean` on the module's header alone (the environment after its imports)"
       out := out.push "  own: the rest of the peak, approximately the module's own elaboration"
+    -- build timing: critical path, rebuild impact and parallel scaling (lakeprof-style)
+    let par := if timing.wallUs > 0 then timing.totalWorkUs.toFloat / timing.wallUs.toFloat else 0
+    out := out.push s!"\n  build timing: wall {fmtSecs timing.wallUs}, total work {fmtSecs timing.totalWorkUs} ({Leanprof.Elab.fmt2 par}× parallelism), critical path {fmtSecs timing.critPathUs} ({timing.critPath.size} {if timing.critPath.size == 1 then "module" else "modules"})"
+    if !timing.critPath.isEmpty then
+      out := out.push "  critical path (root → leaf):"
+      for idx in timing.critPath.toList.take o.top do
+        let m := ms[idx]!
+        out := out.push s!"    {rpad (fmtSecs m.wallUs) 8}  {rpad (fmtBytes m.proc.maxrss) 10}  {m.name}"
+      if timing.critPath.size > o.top then
+        out := out.push s!"    ... {timing.critPath.size - o.top} more on the critical path"
+    -- rebuild impact (modules with downstream dependents)
+    let rebuilders := ((Array.range ms.size).filter fun i => timing.perMod[i]!.rebuildModules > 0).qsort fun a b =>
+      let ta := timing.perMod[a]!
+      let tb := timing.perMod[b]!
+      ta.rebuildTotalUs > tb.rebuildTotalUs || (ta.rebuildTotalUs == tb.rebuildTotalUs && ta.rebuildCritUs > tb.rebuildCritUs)
+    if !rebuilders.isEmpty then
+      out := out.push "  rebuild cost when editing a module (total work / critical path / downstream modules):"
+      for idx in rebuilders.toList.take (min 10 o.top) do
+        let m := ms[idx]!
+        let mt := timing.perMod[idx]!
+        out := out.push s!"    {rpad (fmtSecs mt.rebuildTotalUs) 8} total  {rpad (fmtSecs mt.rebuildCritUs) 8} crit  +{rpad (toString mt.rebuildModules) 4} mods  {m.name}"
+    if timing.scaling.size > 1 then
+      out := out.push "  simulated parallel scaling (from measured module durations and import graph):"
+      for sp in timing.scaling do
+        let spd := if sp.wallUs > 0 then timing.totalWorkUs.toFloat / sp.wallUs.toFloat else 0
+        out := out.push s!"    -j {rpad (toString sp.jobs) 3}  {rpad (fmtSecs sp.wallUs) 8}  ({Leanprof.Elab.fmt2 spd}×)  peak RSS {rpad (fmtBytes sp.peakRss) 10}{if hasPriv then s!"  est {fmtBytes sp.peakPrivEst}" else ""}"
     -- concurrency
     out := out.push s!"\n  modules running at the same time: their peaks add up to at most {fmtBytes concPeak}"
     out := out.push s!"    ({listNames (concSet.map (ms[·]!.name))})"
@@ -624,6 +1031,7 @@ def report (o : Opts) (r : Result) (ncpu : Nat) : String × Json × Bool := Id.r
     let (j, sum) := safeJobs (ms.map (·.proc.maxrss)) lim ncpu
     let shared := ms.foldl (fun a m => max a m.shared) 0
     let (je, sume) := safeJobs (ms.map (·.proc.priv.getD 0)) lim ncpu shared
+    let (jg, sumg) := graphSafeJobs ms timing lim ncpu (usePriv := false)
     if !ms.isEmpty then
       let all := min ncpu ms.size
       if j == 0 then
@@ -632,11 +1040,14 @@ def report (o : Opts) (r : Result) (ncpu : Nat) : String × Json × Bool := Id.r
         out := out.push s!"    jobs: any number fits: the {j} largest resident peaks add up to {fmtBytes sum}"
       else
         out := out.push s!"    jobs: at most {j} at once is safe: the {j} largest resident peaks add up to {fmtBytes sum}"
+      if jg > j then
+        out := out.push s!"    along the import graph (modules that can actually overlap in the DAG): up to {jg} jobs, simulated peak {fmtBytes sumg}"
       if hasPriv && je > j then
         out := out.push s!"    with the shared .olean pages counted once (the {je} largest private peaks plus the largest shared part, {fmtBytes shared}): {if je == all then "any number of" else toString je} jobs, {fmtBytes sume}; an estimate, not a bound"
       if j > 0 && j < all then
         out := out.push s!"    Lake runs as many jobs as it has Lean threads: `LEAN_NUM_THREADS={j} lake build` (each `lean` then has {j} threads too); `leanprof build-memory --clean --jobs {j}` runs the build that way, with each `lean` at its usual threads, and measures it"
     limitJ := Json.mkObj [("limit", toJson lim), ("safe_jobs", toJson j), ("largest_rss_sum", toJson sum),
+      ("graph_safe_jobs", toJson jg), ("graph_rss_peak", toJson sumg),
       ("estimated_jobs", if hasPriv then toJson je else Json.null),
       ("estimated_sum", if hasPriv then toJson sume else Json.null), ("largest_shared", toJson shared),
       ("near", Json.arr (near.map (Json.str ·.name)))]
@@ -656,20 +1067,34 @@ def report (o : Opts) (r : Result) (ncpu : Nat) : String × Json × Bool := Id.r
   if !r.serial.isEmpty then
     out := out.push "\n  memory per command, in a serial elaboration (one command at a time, no parallel proofs; approximate):"
     for s in r.serial do out := out ++ serialText s 10
+  let timingJ := Json.mkObj [
+    ("wall_ms", toJson (timing.wallUs / 1000)),
+    ("total_work_ms", toJson (timing.totalWorkUs / 1000)),
+    ("parallelism", toJson (if timing.wallUs > 0 then timing.totalWorkUs.toFloat / timing.wallUs.toFloat else 0)),
+    ("critical_path_ms", toJson (timing.critPathUs / 1000)),
+    ("critical_path", Json.arr (timing.critPath.map fun idx =>
+      let m := ms[idx]!
+      Json.mkObj [("module", Json.str m.name), ("wall_ms", toJson (m.wallUs / 1000)), ("peak_rss", toJson m.proc.maxrss)])),
+    ("scaling", Json.arr (timing.scaling.map fun sp =>
+      Json.mkObj [("jobs", toJson sp.jobs), ("wall_ms", toJson (sp.wallUs / 1000)),
+        ("speedup", toJson (if sp.wallUs > 0 then timing.totalWorkUs.toFloat / sp.wallUs.toFloat else 0)),
+        ("peak_rss", toJson sp.peakRss), ("peak_private_est", toJson sp.peakPrivEst)]))]
   let j := Json.mkObj [("kind", Json.str "build-memory"), ("version", toJson (1 : Nat)),
     ("schema", Leanprof.Contract.schema "build-memory"),
     ("platform", Json.str platformName), ("cpus", toJson ncpu), ("jobs", match r.jobs with | some j => toJson j | none => Json.null),
     ("build_exit", toJson r.buildExit.toNat), ("max_concurrent", toJson most),
     ("concurrent_peak", Json.mkObj [("sum_of_peaks", toJson concPeak),
       ("modules", Json.arr (concSet.map (Json.str ms[·]!.name)))]),
+    ("build_timing", timingJ),
     ("sampled", match r.sampled with
       | some s => Json.mkObj [("rss_sum", toJson s.rssPeak), ("rss_files", Json.arr (s.rssFiles.map Json.str)),
           ("private_sum_plus_shared", toJson s.estPeak), ("private_files", Json.arr (s.estFiles.map Json.str)),
           ("samples", toJson s.samples)]
       | none => Json.null),
     ("mem_limit", limitJ), ("budget", budgetJ),
-    ("modules", Json.arr (ms.map moduleJson)), ("declarations", Json.arr (r.serial.map serialJson))]
-  return ("\n".intercalate out.toList, j, failed)
+    ("modules", Json.arr (ms.mapIdx fun i m => moduleJson ms m (timing.perMod[i]?.getD {}))),
+    ("declarations", Json.arr (r.serial.map serialJson))]
+  return ("\n".intercalate out.toList, j, failed, timing)
 
 /-! ## The command -/
 
@@ -758,7 +1183,8 @@ def main (argv : List String) : IO UInt32 := do
   for (f, mod) in targets do
     IO.eprintln s!"leanprof: elaborating {f} serially for its memory per command"
     r := { r with serial := r.serial.push (← serialRun le f mod) }
-  let (text, j, failed) := report o r ncpu
+  let (text, j, failed, timing) := report o r ncpu
+  let msSorted := r.modules.qsort (fun a b => a.proc.maxrss > b.proc.maxrss)
   IO.println text
   if let some dir := (o.out : FilePath).parent then IO.FS.createDirAll dir
   let prov ← Leanprof.Contract.provenance (← Leanprof.Contract.workload "" o.files)
@@ -769,6 +1195,14 @@ def main (argv : List String) : IO UInt32 := do
     Leanprof.Contract.reportError "build_failed" s!"`lake build` exited with code {r.buildExit}"
   IO.FS.writeFile o.out (j.pretty ++ "\n")
   IO.println s!"\n  report: {o.out}"
+  if let some tf := o.trace then
+    if let some dir := (tf : FilePath).parent then IO.FS.createDirAll dir
+    IO.FS.writeFile tf ((chromeTraceJson msSorted timing).compress ++ "\n")
+    IO.println s!"  trace (Perfetto): {tf}"
+  if let some df := o.dot then
+    if let some dir := (df : FilePath).parent then IO.FS.createDirAll dir
+    IO.FS.writeFile df (dotGraph msSorted timing)
+    IO.println s!"  graph (DOT): {df}"
   return if failed then 1 else if r.buildExit != 0 then r.buildExit else 0
 
 end Leanprof.BuildMem

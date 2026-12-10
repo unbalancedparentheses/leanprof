@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/doctor.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/doctor.schema.json",
   "title": "leanprof doctor",
   "description": "What leanprof needs, what the project has and which modes work here (`leanprof doctor --json`, the MCP `doctor` tool). `setup_failures` are the required checks that failed, each with an error code and what to do.",
   "type": "object",

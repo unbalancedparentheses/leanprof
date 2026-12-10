@@ -1,4 +1,4 @@
-import Leanprof import Leanprof.Explain import Leanprof.Judge import Leanprof.Fix import Leanprof.Experiment import Leanprof.Workload import Tests.Elab import Tests.ExplainFixes import Tests.Regress import Tests.ElabWhy import Tests.StaticCopies import Examples.Retained import Tests.BuildMem
+import Leanprof import Leanprof.Explain import Leanprof.Judge import Leanprof.Fix import Leanprof.Experiment import Leanprof.Workload import Leanprof.Interop import Tests.Elab import Tests.ExplainFixes import Tests.Regress import Tests.ElabWhy import Tests.StaticCopies import Examples.Retained import Tests.BuildMem
 
 /-! Tests run in-process: the test executable is built with `copyFlags`. -/
 
@@ -41,6 +41,13 @@ def fib : Nat → Nat
   | 0 => 0
   | 1 => 1
   | n + 2 => profile! "test.fib" (fib n + fib (n + 1))
+
+@[profile] def attrProfiledWork (n : Nat) : Nat := n * 3 + 1
+
+@[profile "test.custom_attr"] def customProfiledWork (n : Nat) : Nat := n + 7
+
+open scoped Leanprof in
+profiled def profiledDefWork (n : Nat) : Nat := n * 2
 
 /-- A pure scope around a loop whose result is taken apart (a structure
 projection is a branch the compiler could move `enterPure` into). -/
@@ -954,6 +961,86 @@ def experimentTests : StateT Nat IO Unit := do
       | .ok s => s.baseline == #[sig] && s.test == some "lake test" && s.runs == 3
       | .error _ => false) ""
 
+def interopAndNewFeatureTests : StateT Nat IO Unit := do
+  -- @[profile], @[profile "custom"], and `profiled def`
+  let c0 ← calls "attrProfiledWork"
+  let c1 ← calls "test.custom_attr"
+  let c2 ← calls "profiledDefWork"
+  let mut acc := 0
+  for i in [0:5] do
+    acc := acc + attrProfiledWork i + customProfiledWork i + profiledDefWork i
+  check "syntax: @[profile] and profiled def record scope calls"
+    (acc > 0 && (← calls "attrProfiledWork") == c0 + 5 &&
+      (← calls "test.custom_attr") == c1 + 5 && (← calls "profiledDefWork") == c2 + 5)
+    s!"{← calls "attrProfiledWork"} {← calls "test.custom_attr"} {← calls "profiledDefWork"}"
+  -- Radar JSONL export
+  let measJ := Lean.Json.mkObj [
+    ("leanprof", "measure"), ("command", Lean.toJson #["myapp"]),
+    ("time_ns", Lean.Json.mkObj [("median", Lean.toJson (25000000 : Nat)), ("mean", Lean.toJson (26000000 : Nat))]),
+    ("copies_total", Lean.toJson (42 : Nat)), ("allocs_total", Lean.toJson (1000 : Nat)),
+    ("hardware", Lean.Json.mkObj [("instructions_median", Lean.toJson (9000000 : Nat)), ("cycles_median", Lean.toJson (4000000 : Nat))])]
+  let rad := Interop.toRadarEntries "pkg" measJ
+  let radMetrics := rad.map (·.metric)
+  check "interop: export-radar emits measure time, copies, allocs, and instructions"
+    (radMetrics.contains "pkg/measure/myapp//wall-clock" &&
+      radMetrics.contains "pkg/measure/myapp//copies" &&
+      radMetrics.contains "pkg/measure/myapp//allocations" &&
+      radMetrics.contains "pkg/measure/myapp//instructions") s!"{radMetrics}"
+  -- an elab report: its costs as version 4 names them; version 3 read through the renaming
+  -- (as `export-radar` reads every report), so the same entries
+  let elabRad (j : Lean.Json) := (Interop.toRadarEntries "pkg" j).map fun e => (e.metric, e.value)
+  let v3Rad := match Leanprof.Contract.upgradeReport Tests.Elab.v3 with
+    | .ok j => elabRad j
+    | .error _ => #[]
+  check "interop: export-radar reads an elab report's `total`, a version-3 report's renamed `wall_ns` and `total_ns` the same"
+    (v3Rad.contains ("pkg/compile//heartbeats", 5000) && v3Rad.contains ("pkg/compile/F.lean//heartbeats", 5000) &&
+      v3Rad.contains ("pkg/compile/F.lean//wall-clock", 2)) s!"{v3Rad}"
+  -- LeanBench JSON detection and comparison
+  let lbBase := Lean.Json.mkObj [("results", Lean.Json.arr #[
+    Lean.Json.mkObj [("name", "sort"), ("suite", "array"), ("mean_ns", Lean.toJson (100000 : Nat)), ("median_ns", Lean.toJson (100000 : Nat))],
+    Lean.Json.mkObj [("name", "hash"), ("suite", "array"), ("mean_ns", Lean.toJson (50000 : Nat)), ("median_ns", Lean.toJson (50000 : Nat))]])]
+  let lbNew := Lean.Json.mkObj [("results", Lean.Json.arr #[
+    Lean.Json.mkObj [("name", "sort"), ("suite", "array"), ("mean_ns", Lean.toJson (112000 : Nat)), ("median_ns", Lean.toJson (112000 : Nat))],
+    Lean.Json.mkObj [("name", "hash"), ("suite", "array"), ("mean_ns", Lean.toJson (42000 : Nat)), ("median_ns", Lean.toJson (42000 : Nat))]])]
+  check "interop: detects LeanBench JSON" (Interop.isLeanBenchJson lbBase && Interop.isLeanBenchJson lbNew && !Interop.isLeanBenchJson measJ) ""
+  let (lbDiffs, lbReg) := Interop.compareLeanBench lbBase lbNew 5.0 1000.0
+  check "interop: compares LeanBench benchmarks and flags regressions"
+    (lbReg && lbDiffs.size == 2 && lbDiffs[0]!.name == "array/sort" && lbDiffs[0]!.status == "regression" &&
+      lbDiffs[1]!.name == "array/hash" && lbDiffs[1]!.status == "faster")
+    s!"reg={lbReg} diffs={lbDiffs.map fun d => (d.name, d.status)}"
+  -- Judge with Linux hardware instruction counts: reported in summary notes, and settles
+  -- overloaded paired sessions using the exact 95% sequential sign-test interval.
+  let sBase : Judge.Summary := { median := 100, min := 90, max := 110, overloaded := true, instructions := some (1000000, 999000, 1001000) }
+  let sFast : Judge.Summary := { median := 100, min := 90, max := 110, overloaded := true, instructions := some (950000, 949000, 951000) }
+  let vSum := Judge.judge sBase sFast 1.0
+  check "judge: summary reports hardware instructions in notes"
+    (vSum.notes.any fun n => (n.splitOn "instructions:").length > 1) s!"notes={vSum.notes}"
+  let mkPair (candIns : Nat) : Lean.Json :=
+    let samples : Array Lean.Json := Id.run do
+      let mut out := #[]
+      for i in [:6] do
+        for off in [:2] do
+          let side := if (i + off) % 2 == 0 then "base" else "candidate"
+          let ins := if side == "base" then 1000000 else candIns
+          out := out.push <| Lean.Json.mkObj [
+            ("pair", Lean.toJson i), ("side", Lean.Json.str side),
+            ("time_ns", Lean.toJson (100000000 : Nat)), ("instructions", Lean.toJson ins),
+            ("exit_code", Lean.toJson (0 : Nat)), ("output_present", Lean.Json.bool true),
+            ("stdout_hash", Lean.Json.str "h"), ("stderr_hash", Lean.Json.str "e"), ("output_hash", Lean.Json.str "o")]
+      return out
+    Lean.Json.mkObj [
+      ("leanprof", Lean.Json.str "measure-pair"), ("version", Lean.toJson (1 : Nat)),
+      ("runs", Lean.toJson (6 : Nat)), ("scope", Lean.Json.str ""),
+      ("machine", Lean.Json.mkObj [("overloaded", Lean.Json.bool true)]),
+      ("samples", Lean.Json.arr samples)]
+  let vFast := Judge.judgePaired (mkPair 950000) 1.0
+  let vSlow := Judge.judgePaired (mkPair 1050000) 1.0
+  check "judge: paired hardware instructions decide KEEP/DISCARD even on an overloaded machine"
+    (match vFast, vSlow with
+     | .ok vf, .ok vs => vf.keep && !vf.unsettled && !vs.keep && !vs.worse.isEmpty && !vs.unsettled
+     | _, _ => false)
+    s!"fast={vFast.map (·.keep)} slow={vSlow.map fun v => (v.keep, v.worse)}"
+
 def main (args : List String) : IO UInt32 := do
   -- the retained-memory scenario, run as a child with LEANPROF_RETAINED=1
   if args.head? == some "--retained" then
@@ -972,7 +1059,7 @@ def main (args : List String) : IO UInt32 := do
     return 0
   let compileTime : StateT Nat IO Unit := do
     for (name, ok, detail) in Tests.ElabWhy.cases do check name ok detail
-  let ((), failures) ← (do tests; contractTests; experimentTests; compileTime).run 0
+  let ((), failures) ← (do tests; contractTests; experimentTests; interopAndNewFeatureTests; compileTime).run 0
   if failures == 0 then
     IO.println "all tests passed"
     return 0

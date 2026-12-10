@@ -46,7 +46,8 @@ diagnostics false in` ...) has none, and the reason names its line.
 
 Checks: W and A have their counts, with the driver and (W) with `lean`; N has
 none, and the text, stderr and the JSON (`counts_missing`, per file and
-grouped) say why; `--compact --counts` says it records none; S and C as above. CI runs it; run it
+grouped) say why; `--compact --counts` says it records none; `--two-pass 1
+--counts` says which file only its first pass profiled; S and C as above. CI runs it; run it
 from anywhere: python3 scripts/counts-check.py [path/to/leanprof]
 """
 import json
@@ -314,6 +315,20 @@ try:
     check("--compact --counts: and in the text and on stderr",
           "no exact counts (--counts) for 1 of 1 file" in p.stdout and "--counts: `--compact`" in p.stderr,
           p.stdout[-800:] + p.stderr[-800:])
+
+    # --two-pass profiles every file once without counts, then the costliest N again with them
+    p, j = elab(d, "--two-pass", "1", "--counts", "Proj/A.lean", "Proj/W.lean")
+    fs = files(j)
+    again = (j.get("two_pass") or {}).get("pass2_files") or []
+    once = [f for f in ("Proj/A.lean", "Proj/W.lean") if f not in again]
+    miss = j.get("counts_missing") or [{}]
+    check("--two-pass 1 --counts: the file pass 2 profiled has its counts, the other says pass 1 recorded none",
+          len(again) == 1 and len(once) == 1 and fs.get(again[0], {}).get("counts") is True
+          and fs.get(once[0], {}).get("counts") is False and "--two-pass" in fs.get(once[0], {}).get("counts_missing", "")
+          and miss[0].get("files") == once, (again, j.get("counts_missing"), p.stderr[-800:]))
+    ranking = (j.get("two_pass") or {}).get("pass1_ranking") or []
+    check("--two-pass: pass 1's ranking names its costs `total` (in `unit`), not `total_ns`",
+          ranking and all("total" in r and "total_ns" not in r for r in ranking), ranking[:3])
 
     p, j = elab(d, "Proj/A.lean")
     check("without --counts: nothing said about counts",

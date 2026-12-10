@@ -120,7 +120,17 @@ versioning](https://semver.org); a release is a `vX.Y.Z` tag (see
   and `#leanprof` rename its fields as they load it
   (`Contract.upgradeReport`); a version below 3 is refused with "profile
   again", one above 4 with "update leanprof". Scripts reading `elab.json`
-  must read `total` (and the other new names) instead. `Tests/Elab.lean`
+  must read `total` (and the other new names) instead. What version 3
+  gained late is in version 4 as it was (each declaration's `seq`,
+  `tc_tree`, whose costs are in `unit` and zero for a file whose times are
+  not reported, and `two_pass`), except `two_pass.pass1_ranking`'s
+  `total_ns`, now `total`, renamed on reading too. `export-radar` reads an
+  elab report through the same renaming (its top-level metric is `total`,
+  the files' costs added up, not a wall-clock time), and
+  `scripts/publish-site.py` writes its merged summary as version 4 and
+  profiles again a batch whose checkpoint is of another version. With
+  `--counts`, `--two-pass` says which files only its first pass profiled,
+  which records no counts (`counts_missing`). `Tests/Elab.lean`
   checks the renaming and the refusals; the regress golden check
   (`scripts/regress-check.py`) still renders its version-3 fixtures
   unchanged.
@@ -525,7 +535,7 @@ work before this release is under "Development before 0.1.0" below.
 
 ### Install and first run
 
-- One command: `curl -sSfL https://raw.githubusercontent.com/unbalancedparentheses/leanprof/main/scripts/install.sh | sh`
+- One command: `curl -sSfL https://raw.githubusercontent.com/lambdaclass/leanprof/main/scripts/install.sh | sh`
   installs the prebuilt command for macOS arm64 or x86-64 and Linux x86-64
   or arm64 from the latest release (checked against `SHA256SUMS`), offers
   to fetch samply for sampling (`--samply`, `--no-samply`), or builds from source
@@ -539,7 +549,7 @@ work before this release is under "Development before 0.1.0" below.
   `leanprof help [COMMAND]`.
 - Release archives for the four platforms and the VS Code extension as a
   `.vsix`; use as a library with
-  `require leanprof from git "https://github.com/unbalancedparentheses/leanprof" @ "v0.1.0"`.
+  `require leanprof from git "https://github.com/lambdaclass/leanprof" @ "v0.1.0"`.
 
 ### Any Lake project, unchanged
 

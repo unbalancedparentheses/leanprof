@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/run.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/run.schema.json",
   "title": "leanprof run report",
   "description": "The report of a program run with leanprof's probes (`leanprof run --json`, LEANPROF_JSON) or sampled (`leanprof sample`, with `sampled: true`). Times are nanoseconds.",
   "type": "object",

@@ -393,6 +393,129 @@ def parseData (data : String) : Parsed :=
 
 /-! ## Accumulated costs -/
 
+/-- One node in the merged type-class synthesis flame tree (`Meta.synthInstance` /
+`Meta.synthInstance.apply`), tracking inclusive hierarchy and failed backtracking branches. -/
+structure TcNode where
+  name : String
+  /-- Self cost in the report's unit (ns or heartbeats), excluding nested TC children. -/
+  self : Float := 0
+  /-- Self cost spent in failed (`❌️`/`💥️`) synthesis attempts. -/
+  failedSelf : Float := 0
+  calls : Nat := 0
+  fails : Nat := 0
+  kids : Std.HashMap String Nat := {}
+  deriving Inhabited
+
+structure TcTree where
+  nodes : Array TcNode := #[{ name := "type-class synthesis" }]
+  deriving Inhabited
+
+def TcTree.child (t : TcTree) (p : Nat) (name : String) : TcTree × Nat :=
+  match t.nodes[p]!.kids.get? name with
+  | some i => (t, i)
+  | none =>
+    let i := t.nodes.size
+    let nodes := t.nodes.push { name }
+    ({ nodes := nodes.modify p fun n => { n with kids := n.kids.insert name i } }, i)
+
+def TcTree.add (t : TcTree) (i : Nat) (self : Float) (failed : Bool) : TcTree :=
+  { nodes := t.nodes.modify i fun n =>
+      { n with self := n.self + self,
+               failedSelf := if failed then n.failedSelf + self else n.failedSelf,
+               calls := n.calls + 1,
+               fails := if failed then n.fails + 1 else n.fails } }
+
+partial def TcTree.merge (a b : TcTree) : TcTree := Id.run do
+  if b.nodes.size ≤ 1 then return a
+  let mut t := a
+  let rec go (ai bi : Nat) (t : TcTree) : TcTree := Id.run do
+    let bn := b.nodes[bi]!
+    let mut t := { nodes := t.nodes.modify ai fun an =>
+      { an with self := an.self + bn.self, failedSelf := an.failedSelf + bn.failedSelf,
+                calls := an.calls + bn.calls, fails := an.fails + bn.fails } }
+    for (k, bk) in bn.kids.toList do
+      let (t', ak) := t.child ai k
+      t := go ak bk t'
+    return t
+  return go 0 0 t
+
+/-- Inclusive totals `(total, failedTotal)` for every node of `TcTree`. -/
+def TcTree.totals (t : TcTree) : Array (Float × Float) := Id.run do
+  let mut v := t.nodes.map fun n => (n.self, n.failedSelf)
+  for i' in [0:t.nodes.size] do
+    let i := t.nodes.size - 1 - i'
+    for (_, k) in t.nodes[i]!.kids.toList do
+      let (ti, fi) := v[i]!
+      let (tk, fk) := v[k]!
+      v := v.set! i (ti + tk, fi + fk)
+  return v
+
+/-- Serialize `TcTree` as `{n, v, fv, calls, fails, c?}` for `leanprof html`'s TC flame graph,
+dropping tiny leaves below `minFrac` of total TC cost. -/
+partial def TcTree.toJson (t : TcTree) (minFrac : Float := 0.001) : Option Json :=
+  if t.nodes.size ≤ 1 then none
+  else
+    let v := t.totals
+    let total := v[0]!.1
+    if total ≤ 0 then none
+    else
+      let minV := total * minFrac
+      let rec go (i : Nat) (depth : Nat) : Json :=
+        let n := t.nodes[i]!
+        let (tv, fv) := v[i]!
+        let kids := (n.kids.toArray.filter fun (_, k) => v[k]!.1 ≥ minV && v[k]!.1 > 0).qsort
+          (fun a b => v[a.2]!.1 > v[b.2]!.1)
+        let fields : List (String × Json) :=
+          [("n", Json.str n.name), ("v", Lean.toJson tv), ("fv", Lean.toJson fv),
+           ("calls", Lean.toJson n.calls), ("fails", Lean.toJson n.fails)] ++
+          (if kids.isEmpty || depth > 64 then [] else [("c", Json.arr (kids.map (go ·.2 (depth + 1))))])
+        Json.mkObj fields
+      some (go 0 0)
+
+def isTcClass (cls : String) : Bool :=
+  cls == "Meta.synthInstance" || cls == "Meta.synthInstance.apply"
+
+def tcLabel (n : TNode) : String :=
+  if n.cls == "Meta.synthInstance" then
+    normalizeOp ((n.text.splitOn " ↦ ").head!)
+  else if n.cls == "Meta.synthInstance.apply" then
+    if n.text.startsWith "apply " then
+      match leadingConst (n.text.drop 6).toString with
+      | some c => s!"apply {c}"
+      | none => normalizeOp n.text
+    else normalizeOp n.text
+  else normalizeOp n.text
+
+/-- Fold all `Meta.synthInstance` / `Meta.synthInstance.apply` subtrees of `nodes` into `t`. -/
+def TcTree.addNodes (t : TcTree) (scale : Float) (nodes : Array TNode) : TcTree := Id.run do
+  if nodes.isEmpty then return t
+  -- nearest timed TC ancestor for each node, and sum of direct TC children's amounts
+  let mut tcParent : Array (Option Nat) := Array.replicate nodes.size none
+  let mut tcChildSum : Array Float := Array.replicate nodes.size 0
+  let mut hasTc := false
+  for i in [0:nodes.size] do
+    let n := nodes[i]!
+    let anc := n.parent.bind fun p =>
+      if nodes[p]!.timed && isTcClass nodes[p]!.cls then some p else tcParent[p]!
+    tcParent := tcParent.set! i anc
+    if n.timed && isTcClass n.cls then
+      hasTc := true
+      if let some a := anc then
+        tcChildSum := tcChildSum.modify a (· + n.amount)
+  if !hasTc then return t
+  let mut t := t
+  let mut treeIdx : Array Nat := Array.replicate nodes.size 0
+  for i in [0:nodes.size] do
+    let n := nodes[i]!
+    if n.timed && isTcClass n.cls then
+      let pTree := match tcParent[i]! with | some a => treeIdx[a]! | none => 0
+      let lbl := tcLabel n
+      let (t', idx) := t.child pTree lbl
+      let selfAmt := max (0 : Float) (n.amount - tcChildSum[i]!) * scale
+      t := t'.add idx selfAmt n.failed
+      treeIdx := treeIdx.set! i idx
+  return t
+
 structure LineCost where
   total : Float := 0
   elaboration : Float := 0
@@ -402,6 +525,8 @@ structure LineCost where
   name : String := ""
   /-- the name it declares, from the whole text (`name` is cut at 60 characters) -/
   declared : String := ""
+  /-- elaboration sequence index within the file (0-based, for the compile timeline) -/
+  seq : Nat := 0
   top : Array (Float × String) := #[]  -- most expensive nested operations
   consts : Std.HashMap String (String × Float × Nat) := {}  -- constant ↦ (kind, cost, times)
   /-- Repeatable operations (the outermost of a nest) on this line: (class, operation) ↦
@@ -500,6 +625,11 @@ structure Acc where
   /-- Why the file's `set_option`s could not be checked against `forcedOptions` (elaborated
   with `lean`, `fileOverrides`), or empty: its counts and times may not be the profile's. -/
   optionsUnchecked : String := ""
+  /-- Merged type-class synthesis flame tree (`Meta.synthInstance` / `.apply`). -/
+  tcTree : TcTree := {}
+  /-- Counter of commands seen in the current file (for chronological timeline order). -/
+  cmdSeq : Nat := 0
+  deriving Inhabited
 
 /-- `s` without whitespace. -/
 def squash (s : String) : String := String.ofList (s.toList.filter fun c => !c.isWhitespace)
@@ -695,7 +825,11 @@ def Acc.addParsed (a : Acc) (file : String) (scale : Float) (m : Json) (p : Pars
   let rootAmt := root.amount * scale
   a := { a with grand := a.grand + rootAmt }
   -- per line: total and kind
+  let isNewLine := !a.lines.contains key
   let mut c := a.lines.getD key {}
+  if isNewLine then
+    c := { c with seq := a.cmdSeq }
+    a := { a with cmdSeq := a.cmdSeq + 1 }
   c := { c with total := c.total + rootAmt }
   let mut f := (a.files.back?.map (·.2)).getD {}
   f := { f with total := f.total + rootAmt }
@@ -801,6 +935,8 @@ def Acc.addParsed (a : Acc) (file : String) (scale : Float) (m : Json) (p : Pars
   f := { f with kernel := f.kernel + kern, compile := f.compile + comp, lint := f.lint + lint,
                 elaboration := f.elaboration + rest }
   if !a.files.isEmpty then a := { a with files := a.files.modify (a.files.size - 1) fun (k, _) => (k, f) }
+  -- type-class synthesis flame tree
+  a := { a with tcTree := a.tcTree.addNodes scale nodes }
   -- the constants behind the work
   for (name, kind, cost) in attributions nodes do
     let cost := cost.map (· * scale)
@@ -844,7 +980,9 @@ def Acc.merge (a b : Acc) : Acc := Id.run do
     unless r.tacticRanges.contains k do r := { r with tacticRanges := r.tacticRanges.insert k v }
   r := { r with suggestions := r.suggestions ++ b.suggestions,
                 tacRanges := b.tacRanges.fold (·.insert · ·) r.tacRanges,
-                measures := r.measures ++ b.measures, wrappers := r.wrappers ++ b.wrappers, cmdEnds := b.cmdEnds.fold (·.insert · ·) r.cmdEnds }
+                measures := r.measures ++ b.measures, wrappers := r.wrappers ++ b.wrappers,
+                cmdEnds := b.cmdEnds.fold (·.insert · ·) r.cmdEnds,
+                tcTree := r.tcTree.merge b.tcTree }
   for (k, c) in b.lines do
     -- lines are per file: no two files share a key
     r := { r with lines := r.lines.insert k c }
@@ -950,6 +1088,14 @@ structure Opts where
   /-- `--max-heartbeats N`: list every declaration above N (in `maxHeartbeats`' unit, 1,000
   heartbeats) and exit 1 if there is one. -/
   maxHeartbeats : Option Nat := none
+  /-- `--two-pass [N]`: fast compact pass first to rank files/declarations without tracing
+  distortion, then full pass on the top N files (default 5). -/
+  twoPass : Option Nat := none
+  /-- `--all-files`: with `--project`, profile every `.lean` file in the repo (tests and
+  scripts included), not only built library modules under `.lake/build/lib/lean`. -/
+  allFiles : Bool := false
+  /-- `--firefox FILE`: export a Firefox Profiler JSON profile (`profiler.firefox.com`). -/
+  firefox : Option String := none
 
 /-- Elaborate one declaration at a time (`Elab.async` off): with times (not heartbeats). Lean
 elaborates proofs on worker threads, and a trace node's time is wall time: a declaration's
@@ -1348,6 +1494,7 @@ def profileFile (le : LeanEnv) (o : Opts) (file module : String) : IO Acc := do
     { f with timesMissing := why, total := 0, elaboration := 0, kernel := 0, compile := 0, lint := 0 }
   return { a with files := a.files.modify 0 (fun (k, f) => (k, untimed f)),
                   lines := {}, tactics := {}, ranges := {}, tacticRanges := {}, byClass := {}, ops := {}, grand := 0,
+                  tcTree := { nodes := a.tcTree.nodes.map fun n => { n with self := 0, failedSelf := 0 } },
                   consts := a.consts.fold (fun m k c => m.insert k { c with cost := 0 }) {} }
 
 /-- Profile `files` with `jobs` Lean processes at a time; results in the order of `files`. -/
@@ -1543,6 +1690,26 @@ partial def projectModules : IO (Array (String × String)) := do
       res := res.push (file, ".".intercalate parts)
   return res.qsort (·.1 < ·.1)
 
+/-- All `.lean` files under the current directory (skipping `.lake`, `.git`, `node_modules`
+and hidden directories), as `(file, module)`, sorted. Used by `--project --all-files`. -/
+partial def allProjectFiles : IO (Array (String × String)) := do
+  let skipDir (name : String) : Bool :=
+    name.startsWith "." || name == "node_modules" || name == "build" || name == "target"
+  let rec walk (dir : FilePath) (rel : List String) : IO (Array (String × String)) := do
+    let mut out := #[]
+    let entries ← try dir.readDir catch _ => return #[]
+    for e in entries do
+      if ← e.path.isDir then
+        unless skipDir e.fileName do
+          out := out ++ (← walk e.path (rel ++ [e.fileName]))
+      else if e.fileName.endsWith ".lean" then
+        let file := "/".intercalate (rel ++ [e.fileName])
+        let parts := rel ++ [(e.fileName.dropEnd 5).toString]
+        out := out.push (file, ".".intercalate parts)
+    return out
+  let res ← walk "." []
+  return res.qsort (·.1 < ·.1)
+
 /-- The module a file is, when it is under the current directory. -/
 def moduleOfFile (file : String) : String :=
   let f := if file.startsWith "./" then (file.drop 2).toString else file
@@ -1556,6 +1723,7 @@ partial def parseOpts (o : Opts) : List String → Except String Opts
   | "--keep-base" :: rest => parseOpts { o with keepBase := true } rest
   | "--out" :: f :: rest => parseOpts { o with out := f } rest
   | "--project" :: rest => parseOpts { o with project := true } rest
+  | "--all-files" :: rest => parseOpts { o with project := true, allFiles := true } rest
   | "--module-glob" :: g :: rest => parseOpts { o with project := true, globs := o.globs ++ (g.splitOn ",").toArray } rest
   | "--jobs" :: v :: rest => parseOpts { o with jobs := v.toNat! } rest
   | "-j" :: v :: rest => parseOpts { o with jobs := v.toNat! } rest
@@ -1565,6 +1733,12 @@ partial def parseOpts (o : Opts) : List String → Except String Opts
   | "--threshold" :: v :: rest => parseOpts { o with threshold := some v.toNat! } rest
   | "--no-driver" :: rest => parseOpts { o with driver := false } rest
   | "--compact" :: rest => parseOpts { o with compact := true } rest
+  | "--two-pass" :: v :: rest =>
+    match v.toNat? with
+    | some n => if n == 0 then .error "--two-pass needs at least 1" else parseOpts { o with twoPass := some n } rest
+    | none => parseOpts { o with twoPass := some 5 } (v :: rest)
+  | ["--two-pass"] => .ok { o with twoPass := some 5 }
+  | "--firefox" :: f :: rest => parseOpts { o with firefox := some f } rest
   | "--why" :: rest => parseOpts { o with why := true } rest
   | "--max-heartbeats" :: v :: rest =>
     match v.toNat? with
@@ -1710,6 +1884,198 @@ def measuresJson (acc : Acc) : IO (Array Json) := do
       ("amount", toJson cost), ("not_applicable", Json.str reason)])
   return out
 
+/-! ## Firefox Profiler export (`--firefox FILE`) -/
+
+/-- Build a Firefox Profiler (`profiler.firefox.com`) processed profile JSON from an `elab`
+report's declarations, phases, and top operations, so users can inspect compile cost in
+Firefox Profiler's flame graph, call tree and stack chart. -/
+def firefoxProfileJson (hb : Bool) (rows : Array (String × LineCost)) : Json := Id.run do
+  let mut strings : Array String := #["(root)"]
+  let mut strIdx : Std.HashMap String Nat := ({} : Std.HashMap String Nat).insert "(root)" 0
+  let mut funcNames : Array Nat := #[0]
+  let mut funcFiles : Array Json := #[Json.null]
+  let mut funcIdx : Std.HashMap (String × String) Nat := ({} : Std.HashMap (String × String) Nat).insert ("(root)", "") 0
+  let mut frameFuncs : Array Nat := #[0]
+  let mut frameLines : Array Json := #[Json.null]
+  let mut frameIdx : Std.HashMap (Nat × Nat) Nat := ({} : Std.HashMap (Nat × Nat) Nat).insert (0, 0) 0
+  let mut stackPrefix : Array Json := #[Json.null]
+  let mut stackFrame : Array Nat := #[0]
+  let mut stackIdx : Std.HashMap (Option Nat × Nat) Nat := ({} : Std.HashMap (Option Nat × Nat) Nat).insert (none, 0) 0
+  let mut sampleStacks : Array Nat := #[]
+  let mut sampleTimes : Array Float := #[]
+  let mut sampleWeights : Array Float := #[]
+  let mut curTime : Float := 0
+  -- Order declarations by file then elaboration sequence
+  let ordered := rows.qsort fun a b =>
+    let (fa, la) := splitPos a.1
+    let (fb, lb) := splitPos b.1
+    fa < fb || (fa == fb && (a.2.seq < b.2.seq || (a.2.seq == b.2.seq && la < lb)))
+  -- Helper closures implemented via mutable state inline
+  let internStr (strings : Array String) (strIdx : Std.HashMap String Nat) (s : String) :
+      Array String × Std.HashMap String Nat × Nat :=
+    match strIdx.get? s with
+    | some i => (strings, strIdx, i)
+    | none =>
+      let i := strings.size
+      (strings.push s, strIdx.insert s i, i)
+  let addStack (strings : Array String) (strIdx : Std.HashMap String Nat)
+      (funcNames : Array Nat) (funcFiles : Array Json) (funcIdx : Std.HashMap (String × String) Nat)
+      (frameFuncs : Array Nat) (frameLines : Array Json) (frameIdx : Std.HashMap (Nat × Nat) Nat)
+      (stackPrefix : Array Json) (stackFrame : Array Nat) (stackIdx : Std.HashMap (Option Nat × Nat) Nat)
+      (parent : Option Nat) (name file : String) (line : Nat) :=
+    let (strings, strIdx, ni) := internStr strings strIdx name
+    let (strings, strIdx, fiOpt) :=
+      if file.isEmpty then (strings, strIdx, none)
+      else let (s', m', fi) := internStr strings strIdx file; (s', m', some fi)
+    let (funcNames, funcFiles, funcIdx, fId) := match funcIdx.get? (name, file) with
+      | some id => (funcNames, funcFiles, funcIdx, id)
+      | none =>
+        let id := funcNames.size
+        (funcNames.push ni, funcFiles.push (match fiOpt with | some fi => toJson fi | none => Json.null),
+         funcIdx.insert (name, file) id, id)
+    let (frameFuncs, frameLines, frameIdx, frId) := match frameIdx.get? (fId, line) with
+      | some id => (frameFuncs, frameLines, frameIdx, id)
+      | none =>
+        let id := frameFuncs.size
+        (frameFuncs.push fId, frameLines.push (if line == 0 then Json.null else toJson line),
+         frameIdx.insert (fId, line) id, id)
+    let (stackPrefix, stackFrame, stackIdx, stId) := match stackIdx.get? (parent, frId) with
+      | some id => (stackPrefix, stackFrame, stackIdx, id)
+      | none =>
+        let id := stackPrefix.size
+        (stackPrefix.push (match parent with | some p => toJson p | none => Json.null),
+         stackFrame.push frId, stackIdx.insert (parent, frId) id, id)
+    (strings, strIdx, funcNames, funcFiles, funcIdx, frameFuncs, frameLines, frameIdx,
+     stackPrefix, stackFrame, stackIdx, stId)
+  -- Scale to milliseconds (or kHB for heartbeats)
+  let toUnit (x : Float) : Float := if hb then x / 1000.0 else x / 1e6
+  for (pos, c) in ordered do
+    let (file, line) := splitPos pos
+    let (s1, m1, fn1, ff1, fm1, frf1, frl1, frm1, sp1, sf1, sm1, fileSt) :=
+      addStack strings strIdx funcNames funcFiles funcIdx frameFuncs frameLines frameIdx
+        stackPrefix stackFrame stackIdx (some 0) file file 0
+    let declLbl := if c.name.isEmpty then pos else c.name.replace "\n" " "
+    let (s2, m2, fn2, ff2, fm2, frf2, frl2, frm2, sp2, sf2, sm2, declSt) :=
+      addStack s1 m1 fn1 ff1 fm1 frf1 frl1 frm1 sp1 sf1 sm1 (some fileSt) declLbl file line
+    strings := s2; strIdx := m2; funcNames := fn2; funcFiles := ff2; funcIdx := fm2
+    frameFuncs := frf2; frameLines := frl2; frameIdx := frm2
+    stackPrefix := sp2; stackFrame := sf2; stackIdx := sm2
+    let phases : List (String × Float) :=
+      [("elaboration", c.elaboration), ("kernel", c.kernel), ("compiler", c.compile), ("linter", c.lint)]
+    for (ph, amt) in phases do
+      if amt ≤ 0 then continue
+      let (s3, m3, fn3, ff3, fm3, frf3, frl3, frm3, sp3, sf3, sm3, phSt) :=
+        addStack strings strIdx funcNames funcFiles funcIdx frameFuncs frameLines frameIdx
+          stackPrefix stackFrame stackIdx (some declSt) ph file line
+      strings := s3; strIdx := m3; funcNames := fn3; funcFiles := ff3; funcIdx := fm3
+      frameFuncs := frf3; frameLines := frl3; frameIdx := frm3
+      stackPrefix := sp3; stackFrame := sf3; stackIdx := sm3
+      let w := toUnit amt
+      -- Attribute top nested operations under elaboration when available
+      if ph == "elaboration" && !c.top.isEmpty then
+        let mut accounted : Float := 0
+        for (opAmt, opName) in c.top do
+          let ow := toUnit opAmt
+          if ow > 0 && accounted + ow ≤ w * 1.05 then
+            let (s4, m4, fn4, ff4, fm4, frf4, frl4, frm4, sp4, sf4, sm4, opSt) :=
+              addStack strings strIdx funcNames funcFiles funcIdx frameFuncs frameLines frameIdx
+                stackPrefix stackFrame stackIdx (some phSt) opName file line
+            strings := s4; strIdx := m4; funcNames := fn4; funcFiles := ff4; funcIdx := fm4
+            frameFuncs := frf4; frameLines := frl4; frameIdx := frm4
+            stackPrefix := sp4; stackFrame := sf4; stackIdx := sm4
+            curTime := curTime + ow
+            sampleStacks := sampleStacks.push opSt
+            sampleTimes := sampleTimes.push curTime
+            sampleWeights := sampleWeights.push ow
+            accounted := accounted + ow
+        let rem := max (0 : Float) (w - accounted)
+        if rem > 0 then
+          curTime := curTime + rem
+          sampleStacks := sampleStacks.push phSt
+          sampleTimes := sampleTimes.push curTime
+          sampleWeights := sampleWeights.push rem
+      else
+        curTime := curTime + w
+        sampleStacks := sampleStacks.push phSt
+        sampleTimes := sampleTimes.push curTime
+        sampleWeights := sampleWeights.push w
+  let nFuncs := funcNames.size
+  let nFrames := frameFuncs.size
+  let nStacks := stackPrefix.size
+  let nSamples := sampleStacks.size
+  let thread := Json.mkObj [
+    ("processType", Json.str "default"),
+    ("processStartupTime", toJson (0 : Nat)),
+    ("processShutdownTime", toJson curTime),
+    ("registerTime", toJson (0 : Nat)),
+    ("unregisterTime", Json.null),
+    ("pausedRanges", Json.arr #[]),
+    ("name", Json.str (if hb then "leanprof elab (kHB)" else "leanprof elab (ms)")),
+    ("isMainThread", Json.bool true),
+    ("pid", Json.str "1"),
+    ("tid", toJson (1 : Nat)),
+    ("samples", Json.mkObj [
+      ("stack", Json.arr (sampleStacks.map toJson)),
+      ("time", Json.arr (sampleTimes.map toJson)),
+      ("weight", Json.arr (sampleWeights.map toJson)),
+      ("weightType", Json.str (if hb then "samples" else "tracing-ms")),
+      ("length", toJson nSamples)]),
+    ("markers", Json.mkObj [
+      ("data", Json.arr #[]), ("name", Json.arr #[]), ("startTime", Json.arr #[]),
+      ("endTime", Json.arr #[]), ("phase", Json.arr #[]), ("category", Json.arr #[]),
+      ("length", toJson (0 : Nat))]),
+    ("stackTable", Json.mkObj [
+      ("frame", Json.arr (stackFrame.map toJson)),
+      ("category", Json.arr (Array.replicate nStacks (toJson (0 : Nat)))),
+      ("subcategory", Json.arr (Array.replicate nStacks (toJson (0 : Nat)))),
+      ("prefix", Json.arr stackPrefix),
+      ("length", toJson nStacks)]),
+    ("frameTable", Json.mkObj [
+      ("address", Json.arr (Array.replicate nFrames (toJson (-1 : Int)))),
+      ("inlineDepth", Json.arr (Array.replicate nFrames (toJson (0 : Nat)))),
+      ("category", Json.arr (Array.replicate nFrames (toJson (0 : Nat)))),
+      ("subcategory", Json.arr (Array.replicate nFrames (toJson (0 : Nat)))),
+      ("func", Json.arr (frameFuncs.map toJson)),
+      ("nativeSymbol", Json.arr (Array.replicate nFrames Json.null)),
+      ("innerWindowID", Json.arr (Array.replicate nFrames Json.null)),
+      ("implementation", Json.arr (Array.replicate nFrames Json.null)),
+      ("line", Json.arr frameLines),
+      ("column", Json.arr (Array.replicate nFrames Json.null)),
+      ("length", toJson nFrames)]),
+    ("funcTable", Json.mkObj [
+      ("isJS", Json.arr (Array.replicate nFuncs (Json.bool false))),
+      ("relevantForJS", Json.arr (Array.replicate nFuncs (Json.bool false))),
+      ("name", Json.arr (funcNames.map toJson)),
+      ("resource", Json.arr (Array.replicate nFuncs (toJson (-1 : Int)))),
+      ("fileName", Json.arr funcFiles),
+      ("lineNumber", Json.arr (Array.replicate nFuncs Json.null)),
+      ("columnNumber", Json.arr (Array.replicate nFuncs Json.null)),
+      ("length", toJson nFuncs)]),
+    ("resourceTable", Json.mkObj [
+      ("lib", Json.arr #[]), ("name", Json.arr #[]), ("host", Json.arr #[]),
+      ("type", Json.arr #[]), ("length", toJson (0 : Nat))]),
+    ("nativeSymbols", Json.mkObj [
+      ("libIndex", Json.arr #[]), ("address", Json.arr #[]), ("name", Json.arr #[]),
+      ("functionSize", Json.arr #[]), ("length", toJson (0 : Nat))]),
+    ("stringArray", Json.arr (strings.map Json.str))]
+  let metaObj := Json.mkObj [
+    ("interval", toJson (1 : Nat)),
+    ("startTime", toJson (0 : Nat)),
+    ("abi", Json.str ""),
+    ("misc", Json.str ""),
+    ("oscpu", Json.str ""),
+    ("platform", Json.str ""),
+    ("processType", toJson (0 : Nat)),
+    ("categories", Json.arr #[Json.mkObj [("name", Json.str "Lean"), ("color", Json.str "blue"), ("subcategories", Json.arr #[Json.str "Other"])]]),
+    ("stackwalk", toJson (0 : Nat)),
+    ("debug", Json.bool false),
+    ("gczeal", toJson (0 : Nat)),
+    ("version", toJson (29 : Nat)),
+    ("preprocessedProfileVersion", toJson (48 : Nat)),
+    ("product", Json.str "leanprof elab"),
+    ("symbolicated", Json.bool true)]
+  Json.mkObj [("meta", metaObj), ("libs", Json.arr #[]), ("threads", Json.arr #[thread])]
+
 /-! ## The command -/
 
 /-- Hardware threads, or 0 (`System.Platform.Internal.getHardwareConcurrency`, which
@@ -1720,7 +2086,7 @@ opaque hardwareConcurrency : Unit → UInt32
 def main (argv : List String) : IO UInt32 := do
   let o ← IO.ofExcept (parseOpts {} argv)
   if o.files.isEmpty && !o.project then
-    throw <| IO.userError "usage: leanprof elab [--heartbeats] [--project | --module-glob GLOB] [--jobs N] [--counts] [--compact] [--why] [--max-heartbeats N] [--threshold N] [--no-defs] [--no-driver] [--top N] [--out FILE] [FILE.lean...]"
+    throw <| IO.userError "usage: leanprof elab [--heartbeats] [--project [--all-files] | --module-glob GLOB] [--jobs N] [--counts] [--compact | --two-pass [N]] [--why] [--max-heartbeats N] [--threshold N] [--firefox FILE] [--no-defs] [--no-driver] [--top N] [--out FILE] [FILE.lean...]"
   let tStart ← IO.monoNanosNow
   -- the modules must be built: their imports are read from `.olean` files
   if o.project && o.build then
@@ -1750,18 +2116,60 @@ def main (argv : List String) : IO UInt32 := do
   unless countsOff.isEmpty do IO.eprintln s!"leanprof: --counts: {countsOff}"
   let mut files : Array (String × String) := o.files.map fun f => (f, moduleOfFile f)
   if o.project then
-    let mods ← projectModules
+    let mods ← if o.allFiles then allProjectFiles else projectModules
     let sel := if o.globs.isEmpty then mods else
       mods.filter fun (_, m) => o.globs.any fun g => globMatch g.toList m.toList
     files := files ++ sel.filter fun (f, _) => !files.any (·.1 == f)
     if files.isEmpty then
-      throw <| IO.userError "no modules to profile (none built under .lake/build/lib/lean, or none matches --module-glob)"
+      throw <| IO.userError (if o.allFiles then "no .lean files found matching --module-glob"
+        else "no modules to profile (none built under .lake/build/lib/lean, or none matches --module-glob; try --all-files)")
   let cores := (hardwareConcurrency ()).toNat
   -- each `lean` elaborates with several threads of its own
   let jobs := if o.jobs > 0 then o.jobs else max 1 (cores / 2)
-  if files.size > 1 then
-    IO.eprintln s!"leanprof: elaborating {files.size} files, {min jobs files.size} at a time"
-  let results ← profileAll le o files jobs
+  -- Two-pass mode (`--two-pass [N]`): fast compact pass first to rank files & declarations
+  -- without tracing distortion, then re-elaborate only the top N files with full tracing.
+  let (results, twoPassJ) ← match o.twoPass with
+    | some topN =>
+      let pass1Opts := if le.driver.isEmpty then { o with defs := false, why := false, diagnostics := false }
+        else { o with compact := true, defs := false, why := false, diagnostics := false }
+      IO.eprintln s!"leanprof: --two-pass pass 1/2 (compact ranking of {files.size} {if files.size == 1 then "file" else "files"})"
+      let tP1 ← IO.monoNanosNow
+      let p1 ← profileAll le pass1Opts files jobs
+      let tP1End ← IO.monoNanosNow
+      let p1Acc := p1.foldl Acc.merge {}
+      -- Undistorted Pass 1 declaration ranking (top 20)
+      let p1Decls := (p1Acc.lines.toArray.filter (·.2.total > 0)).qsort (fun a b => a.2.total > b.2.total)
+      let p1RankJ := Json.arr ((p1Decls.toList.take 20).toArray.map fun (pos, lc) =>
+        Json.mkObj [("pos", Json.str pos), ("name", Json.str (lc.name.replace "\n" " ")), ("total", toJson lc.total)])
+      -- Rank files by Pass 1 total cost and pick top N for full Pass 2
+      let rankedIdx := (Array.range files.size).qsort fun a b =>
+        let ta := (p1[a]!.files[0]?.map (·.2.total)).getD 0
+        let tb := (p1[b]!.files[0]?.map (·.2.total)).getD 0
+        ta > tb
+      let hotIdx := rankedIdx.extract 0 (min topN rankedIdx.size)
+      let hotFiles := hotIdx.map (files[·]!)
+      IO.eprintln s!"leanprof: --two-pass pass 2/2 (full trace on top {hotFiles.size} {if hotFiles.size == 1 then "file" else "files"}: {", ".intercalate (hotFiles.map (·.1)).toList})"
+      let tP2 ← IO.monoNanosNow
+      let p2 ← profileAll le { o with compact := false } hotFiles jobs
+      let tP2End ← IO.monoNanosNow
+      -- pass 1 records no counts: with `--counts`, every file pass 2 did not profile again says so
+      let unprofiled := s!"`--two-pass` profiled it only in pass 1, which records no counts: raise N to include it"
+      let mut merged := if !o.diagnostics then p1 else p1.map fun r =>
+        { r with files := r.files.map fun (k, f) => (k, { f with countsMissing := unprofiled }) }
+      for k in [0:hotIdx.size] do
+        merged := merged.set! hotIdx[k]! p2[k]!
+      let tpJ := Json.mkObj [
+        ("enabled", Json.bool true),
+        ("pass1_files", toJson files.size),
+        ("pass2_files", Json.arr (hotFiles.map (Json.str ·.1))),
+        ("pass1_ns", toJson (tP1End - tP1)),
+        ("pass2_ns", toJson (tP2End - tP2)),
+        ("pass1_ranking", p1RankJ)]
+      pure (merged, some tpJ)
+    | none =>
+      if files.size > 1 then
+        IO.eprintln s!"leanprof: elaborating {files.size} files, {min jobs files.size} at a time"
+      pure (← profileAll le o files jobs, none)
   let tProfiled ← IO.monoNanosNow
   let acc := results.foldl Acc.merge {}
   let hb := o.heartbeats
@@ -1961,6 +2369,7 @@ def main (argv : List String) : IO UInt32 := do
     -- in the report's `unit` (nanoseconds or heartbeats)
     ("total", toJson c.total), ("elab", toJson c.elaboration), ("kernel", toJson c.kernel),
     ("compile", toJson c.compile), ("lint", toJson c.lint),
+    ("seq", toJson c.seq),
     ("top", Json.arr (c.top.map fun (a, op) => Json.mkObj [("amount", toJson a), ("op", Json.str op)])),
     ("unfolded", Json.arr (((lineConsts c).toList.take 5).toArray.map fun (s, kind, x, t) =>
       Json.mkObj (constJson s kind x t))),
@@ -2072,6 +2481,12 @@ def main (argv : List String) : IO UInt32 := do
           ("written", j.getObjValD "written"), ("reaches", j.getObjValD "reaches")]))),
       ("timing", Json.mkObj [("build_ns", toJson (tBuilt - tStart)), ("profile_ns", toJson (tProfiled - tBuilt)),
         ("report_ns", toJson (tEnd - tProfiled)), ("jobs", toJson (min jobs files.size))])])
+  let report := match acc.tcTree.toJson with
+    | some tcJ => report.setObjVal! "tc_tree" tcJ
+    | none => report
+  let report := match twoPassJ with
+    | some tpJ => report.setObjVal! "two_pass" tpJ
+    | none => report
   -- `--max-heartbeats N`: every declaration above the budget, also in the report
   let over := match o.maxHeartbeats with
     | some n => ElabWhy.overBudget report n
@@ -2083,6 +2498,10 @@ def main (argv : List String) : IO UInt32 := do
           ("kernel", sc.getObjValD "kernel")]))])
     | none => report
   IO.FS.writeFile o.out report.compress
+  if let some ff := o.firefox then
+    if let some dir := (ff : FilePath).parent then IO.FS.createDirAll dir
+    IO.FS.writeFile ff ((firefoxProfileJson hb rows).compress ++ "\n")
+    IO.println s!"written Firefox Profiler trace to {ff} (open at https://profiler.firefox.com)"
   if o.why then
     IO.print (ElabWhy.text report (min o.top 10))
   if !failed.isEmpty then

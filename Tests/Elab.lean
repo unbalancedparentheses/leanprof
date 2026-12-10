@@ -69,9 +69,13 @@ def summary (a : Acc) : String :=
 /-- A heartbeat report of version 3, whose `*_ns` fields held heartbeats (issue #7). -/
 def v3 : Lean.Json := Lean.Json.parse ("{\"version\":3,\"elab\":true,\"unit\":\"heartbeats\",\"wall_ns\":5000," ++
   "\"scopes\":[{\"name\":\"theorem t\",\"pos\":\"F.lean:1\",\"total_ns\":5000,\"elab_ns\":4000," ++
-  "\"kernel_ns\":1000,\"compile_ns\":0,\"lint_ns\":0,\"top\":[{\"op\":\"simp\",\"amount\":300}]}]," ++
+  "\"kernel_ns\":1000,\"compile_ns\":0,\"lint_ns\":0,\"seq\":0,\"top\":[{\"op\":\"simp\",\"amount\":300}]}]," ++
   "\"files\":[{\"file\":\"F.lean\",\"total_ns\":5000,\"elab_ns\":4000,\"kernel_ns\":1000,\"compile_ns\":0," ++
-  "\"lint_ns\":0,\"wall_ns\":2000000000}]}") |>.toOption.get!
+  "\"lint_ns\":0,\"wall_ns\":2000000000}]," ++
+  -- what version 3 gained late (`seq`, `tc_tree`, `--two-pass`): read the same way
+  "\"tc_tree\":{\"n\":\"type-class synthesis\",\"v\":10,\"fv\":2,\"calls\":1,\"fails\":0}," ++
+  "\"two_pass\":{\"enabled\":true,\"pass1_files\":1,\"pass2_files\":[\"F.lean\"],\"pass1_ns\":7,\"pass2_ns\":9," ++
+  "\"pass1_ranking\":[{\"pos\":\"F.lean:1\",\"name\":\"theorem t\",\"total_ns\":5000}]}}") |>.toOption.get!
 
 open Leanprof.Contract in
 /-- Reports of other versions: version 3 read under version 4's names, version 4 as is,
@@ -93,6 +97,13 @@ def upgrade (check : String → Bool → String → StateT Nat IO Unit) : StateT
         n f "wall_ns" == some 2000000000 && n top "amount" == some 300 &&
         (keys j ++ keys s ++ keys f).all (fun k => !k.endsWith "_ns" || k == "wall_ns") && !(keys j).contains "wall_ns" &&
         (j.getObjVal? "schema").toOption == some (schema "elab" elabSchemaVersion))
+      j.compress
+    let tp := (j.getObjVal? "two_pass").toOption.getD .null
+    let rank := ((tp.getObjValAs? (Array Lean.Json) "pass1_ranking").toOption.getD #[])[0]!
+    let tc := (j.getObjVal? "tc_tree").toOption.getD .null
+    check "elab: a version-3 report's `seq`, `tc_tree` and `--two-pass` ranking are read, the ranking's cost as `total`"
+      (n s "seq" == some 0 && n tc "v" == some 10 && n tc "fv" == some 2 && n rank "total" == some 5000 &&
+        !(keys rank).contains "total_ns" && n tp "pass1_ns" == some 7 && n tp "pass2_ns" == some 9)
       j.compress
     check "elab: a version-4 report is read as it is" (match upgradeReport j with | .ok k => k == j | .error _ => false) ""
   let refused (v : Nat) (says : String) : Bool := match upgradeReport (v3.setObjVal! "version" (Lean.toJson v)) with
@@ -335,5 +346,31 @@ def run (check : String → Bool → String → StateT Nat IO Unit) : StateT Nat
     check s!"elab: descriptions that are never reported are not kept ({chunk}-byte reads)"
       ((← kept.get) * 4 < big.utf8ByteSize) s!"kept={← kept.get} of {big.utf8ByteSize}"
   upgrade check
+  -- type-class synthesis flame tree (`tc_tree`): nested subgoals and failed backtracking cost
+  let tcTrace := "[Elab.command] [0.020000] ✅️ def x := a + b
+  [Meta.synthInstance] [0.012000] ✅️ HAdd Nat Nat Nat ↦ instHAdd
+    [Meta.synthInstance.apply] [0.004000] ❌️ apply @instBad to HAdd Nat Nat Nat
+      [Meta.synthInstance] [0.003000] ❌️ BadSub Nat
+    [Meta.synthInstance.apply] [0.005000] ✅️ apply @instHAdd to HAdd Nat Nat Nat
+      [Meta.synthInstance] [0.002000] ✅️ Add Nat ↦ instAddNat"
+  let tcNodes := parseTrace tcTrace
+  let tcT := ({} : TcTree).addNodes 1000 tcNodes
+  let tcTotals := tcT.totals
+  check "elab: type-class synthesis flame tree captures hierarchy and failed backtracking"
+    (near tcTotals[0]!.1 12.0 && near tcTotals[0]!.2 4.0 && tcT.nodes.size == 6 && tcT.toJson.isSome)
+    s!"total={tcTotals[0]!.1} failed={tcTotals[0]!.2} nodes={tcT.nodes.size}"
+  -- option parsing for --two-pass, --all-files, --firefox
+  let o1 := parseOpts {} ["--project", "--all-files", "--two-pass", "3", "--firefox", "ff.json"]
+  let o2 := parseOpts {} ["--two-pass", "Examples/ElabHeavy.lean"]
+  check "elab: parse --two-pass, --all-files, --firefox"
+    (match o1, o2 with
+     | .ok a, .ok b => a.project && a.allFiles && a.twoPass == some 3 && a.firefox == some "ff.json" &&
+         b.twoPass == some 5 && b.files == #["Examples/ElabHeavy.lean"]
+     | _, _ => false) ""
+  -- Firefox Profiler JSON export
+  let ff := firefoxProfileJson true #[("F.lean:1", { total := 50000, elaboration := 40000, kernel := 10000, name := "def f", seq := 0 })]
+  let ffThreads := (ff.getObjValAs? (Array Lean.Json) "threads").toOption.getD #[]
+  check "elab: Firefox Profiler JSON exports valid thread and samples"
+    (ffThreads.size == 1 && ((ff.getObjVal? "meta" >>= (·.getObjValAs? Nat "version")).toOption == some 29)) ""
 
 end Tests.Elab

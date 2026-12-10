@@ -131,8 +131,99 @@ pre code { font-size: inherit; background: none; padding: 0; }
 .button {
   display: inline-block; padding: 0.55rem 1.05rem; border-radius: 5px;
   background: var(--ink); color: var(--paper); text-decoration: none; font-weight: 600;
+  border: 1px solid transparent;
 }
-.button:hover { background: var(--accent); }
+.button:hover { background: var(--accent); color: #ffffff; }
+.button.ghost {
+  background: var(--sheet); color: var(--ink); border-color: var(--rule);
+}
+.button.ghost:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-wash); }
+
+/* Live Mathlib Explorer spotlight */
+.explorer-card {
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 2rem 2.2rem;
+}
+.explorer-head .eyebrow {
+  margin: 0 0 0.4rem;
+  font: 600 0.78rem var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+}
+.explorer-card h2 { margin: 0 0 0.6rem; font-size: clamp(1.45rem, 2.8vw, 2rem); }
+.explorer-sub { margin: 0; max-width: 48rem; color: var(--muted); }
+.stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 1.5rem 0 1.2rem;
+  padding: 1rem 0;
+  border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
+}
+.stats div { min-width: 0; }
+.stats dt { font-size: 0.85rem; color: var(--muted); }
+.stats dd { margin: 0.15rem 0 0; font: 600 1.45rem/1.15 var(--mono); color: var(--ink); }
+.explorer-note { margin: 0; font-size: 0.94rem; color: var(--muted); max-width: 56rem; }
+
+/* Client-side drag-and-drop viewer */
+.viewer-wrap { max-width: var(--wide); margin: 0 auto; padding: 2rem 1rem 0; }
+.viewer-wrap h1 { font-size: clamp(1.7rem, 3.2vw, 2.3rem); margin: 0 0 0.5rem; letter-spacing: -0.02em; }
+.viewer-lead { margin: 0 0 1.4rem; color: var(--muted); max-width: 48rem; }
+.dropzone {
+  border: 2px dashed var(--rule);
+  border-radius: 8px;
+  background: var(--sheet);
+  padding: 2.4rem 1.5rem;
+  text-align: center;
+  transition: border-color 0.15s, background 0.15s;
+  cursor: pointer;
+}
+.dropzone.over { border-color: var(--accent); background: var(--accent-wash); }
+.dropzone p { margin: 0.4rem 0; }
+.dropzone .dz-title { font-size: 1.15rem; font-weight: 600; color: var(--ink); }
+.dropzone .dz-hint { font-size: 0.92rem; color: var(--muted); }
+.viewer-samples { margin: 1.2rem 0 0; display: flex; gap: 0.8rem; align-items: center; flex-wrap: wrap; font-size: 0.92rem; color: var(--muted); }
+.viewer-samples button, .viewer-bar button, .viewer-bar a.vbtn {
+  font: 600 0.85rem var(--mono);
+  padding: 0.4rem 0.75rem;
+  border-radius: 5px;
+  border: 1px solid var(--rule);
+  background: var(--sheet);
+  color: var(--ink);
+  cursor: pointer;
+  text-decoration: none;
+}
+.viewer-samples button:hover, .viewer-bar button:hover, .viewer-bar a.vbtn:hover {
+  border-color: var(--accent); color: var(--accent); background: var(--accent-wash);
+}
+.viewer-bar {
+  display: none;
+  align-items: center;
+  gap: 0.7rem;
+  flex-wrap: wrap;
+  margin: 0 0 0.8rem;
+  padding: 0.7rem 0.9rem;
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+}
+.viewer-bar.active { display: flex; }
+.viewer-files { font: 400 0.84rem var(--mono); color: var(--muted); flex: 1; min-width: 12rem; }
+.viewer-status { margin: 0.8rem 0 0; font-size: 0.92rem; color: var(--signal); min-height: 1.2em; }
+.viewer-frame {
+  display: none;
+  width: 100%;
+  height: 82vh;
+  min-height: 36rem;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--sheet);
+}
+.viewer-frame.active { display: block; }
 
 .evidence { margin-top: 3rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.6rem; }
 .pane { margin: 0; min-width: 0; }
@@ -251,6 +342,8 @@ td code { font-size: 0.8rem; }
 
 /* Narrow screens */
 @media (max-width: 860px) {
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .explorer-card { padding: 1.4rem 1.2rem; }
   .points li { padding-left: 0; }
   .points li > strong:first-child { position: static; display: block; width: auto; margin-bottom: 0.3rem; }
   .result { grid-template-columns: minmax(0, 1fr); }

@@ -983,27 +983,36 @@ def tools : Array Json := #[
   tool "stat" "One-screen summary of a run: wall/CPU time, peak memory, allocations, copies, frees, tasks, top scopes."
     exeProps ["executable"] runOut,
   tool "elab" ("Compile cost per line and declaration of Lean files (elaboration, kernel, compiler), optionally in " ++
-    "exact heartbeats. With why: for the costliest declarations, the causes the profile shows (a costly simp, " ++
-    "definitions unfolded, instance searches that fail, decide, the kernel, repeated work), each with what was " ++
-    "observed and a change to try, among them Lean's own `simp only [...]` list for each simp. With max_heartbeats: " ++
-    "every declaration above that budget (maxHeartbeats' unit, 1,000 heartbeats), an error if there is one.")
-    [("files", aProp "Lean files"), ("heartbeats", bProp "count heartbeats (deterministic) instead of time"),
+    "exact heartbeats, plus type-class synthesis flame tree (`tc_tree`). With two_pass: fast compact pass first " ++
+    "to rank hotspots without tracing distortion, then full trace on the top N files. With why: for the costliest " ++
+    "declarations, the causes the profile shows (a costly simp, definitions unfolded, instance searches that fail, " ++
+    "decide, the kernel, repeated work), each with what was observed and a change to try, among them Lean's own " ++
+    "`simp only [...]` list for each simp. With max_heartbeats: every declaration above that budget (maxHeartbeats' " ++
+    "unit, 1,000 heartbeats), an error if there is one.")
+    [("files", aProp "Lean files (omit with all_files: true to profile every .lean file in the repo)"),
+     ("heartbeats", bProp "count heartbeats (deterministic) instead of time"),
+     ("two_pass", nProp "two-pass mode: compact ranking pass first, then full trace on the top N files"),
+     ("all_files", bProp "with project profiling, include all .lean files in the repo (tests and scripts too)"),
+     ("firefox", sProp "export a Firefox Profiler JSON file inside the project"),
      ("why", bProp "explain the costliest declarations and record Lean's simp only list for each simp"),
      ("max_heartbeats", nProp "list every declaration above this many thousand heartbeats (implies heartbeats)"),
-     ("top", nProp "lines shown")] ["files"]
+     ("top", nProp "lines shown")] []
     [("exit_code", nProp "the command's exit code"), ("report", sProp "the report written (schemas/elab.schema.json)"),
      ("over_budget", bProp "declarations above max_heartbeats (listed in the text)")],
   tool "build_memory" ("Run `lake build` with every `lean` process measured: each module's peak memory (resident " ++
-    "set; on macOS also the footprint), split into its imports and its own elaboration, which modules ran at the " ++
-    "same time, the most jobs that fit a memory limit, and a per-module budget. Only modules Lake compiles are " ++
-    "measured (clean rebuilds the project's own). decls elaborates the heaviest modules serially and names the " ++
-    "commands during which memory peaked (approximate). The JSON report is saved (default .lake/leanprof/build-memory.json).")
+    "set; on macOS also the footprint), split into its imports and its own elaboration, build critical path, " ++
+    "per-module slack and rebuild impact, simulated `-j` parallel scaling, worst-case and DAG-aware safe jobs " ++
+    "under a memory limit, and a per-module budget. Only modules Lake compiles are measured (clean rebuilds the " ++
+    "project's own). decls elaborates the heaviest modules serially and names the commands during which memory " ++
+    "peaked (approximate). The JSON report is saved (default .lake/leanprof/build-memory.json).")
     [("mem_limit", sProp "memory available to the build, e.g. 8G: flags modules near it and gives the most jobs that fit"),
      ("max_memory", sProp "budget per module, e.g. 6G: an error when a module's peak is above it"),
      ("jobs", nProp "Lake's parallel jobs for this build (default: one per CPU)"),
      ("clean", bProp "remove .lake/build first, so every module of the project is compiled and measured"),
      ("imports", bProp "measure each module's imports apart (default true)"),
      ("decls", nProp "elaborate the N heaviest modules serially and report memory per command"),
+     ("trace", sProp "write a Perfetto/Chrome trace timeline of the build (inside the project)"),
+     ("dot", sProp "write a transitively-reduced Graphviz DOT dependency graph (inside the project)"),
      ("targets", aProp "Lake targets to build (default: the default targets)"),
      ("top", nProp "modules shown (default 20)"), ("out", sProp "where to save the JSON report")] []
     [("exit_code", nProp "the command's exit code"),
@@ -1089,10 +1098,16 @@ def tools : Array Json := #[
      ("fixed", bProp "measure exactly runs pairs, no early stop"),
      ("min_change", sProp "smallest time change in percent that counts (default 1)"),
      ("scope", sProp "time only the region the program wraps in Leanprof.bench with this name"),
+     ("scopes", aProp "time several named Leanprof.bench regions together in one session"),
      ("warmup", nProp "warmup pairs (default 1)"), ("check_output", sProp "output file compared instead of stdout"),
      ("out", sProp "session file (default .lake/leanprof/paired.json)")] []
     ([("session", sProp "the session written (schemas/measure-pair.schema.json)"),
       ("judge", oProp "judge --json of the session (schemas/judge.schema.json)")] ++ verdictOut),
+  tool "export_radar" "Export leanprof or LeanBench JSON reports as `leanprover/radar` JSONL (`measurements.jsonl`)."
+    [("reports", aProp "report JSON paths (default: reports in .lake/leanprof/)"),
+     ("prefix", sProp "metric name prefix"), ("top", nProp "top scopes/modules to include (default 20)"),
+     ("out", sProp "output JSONL path inside the project (default .lake/leanprof/radar.jsonl)")] []
+    [("out", sProp "the Radar JSONL file written"), ("lines", nProp "number of measurement lines written")],
   tool "judge" ("KEEP or DISCARD a change: from two measure summaries (output, copies, allocations, heartbeats, " ++
     "time), or from one measure_pair session (output and a paired 95% median interval on time).")
     [("base", sProp "baseline measure summary"), ("new", sProp "new measure summary"),
@@ -1386,12 +1401,18 @@ def callTool (name : String) (a : Json) : IO Json := do
     return res s!"{r.out}\n{tailText r.err 10}" [("exit_code", toJson r.rc.toNat), ("report", Json.str ".lake/leanprof/report.json")]
   | "elab" =>
     let files := argStrs a "files"
-    if files.isEmpty then toolFail "bad_argument" "missing argument: files"
+    let allFiles := argBool a "all_files"
+    if files.isEmpty && !allFiles then toolFail "bad_argument" "missing argument: files (or set all_files: true)"
     -- `leanprof elab` reads options anywhere among its files (`--out F`)
     for f in files do notOption f
     let budget := (argNat a "max_heartbeats").map (#["--max-heartbeats", toString ·]) |>.getD #[]
+    let twoPass := (argNat a "two_pass").map (#["--two-pass", toString ·]) |>.getD #[]
+    let firefoxArgs ← match argStr a "firefox" with
+      | some f => do pure #["--firefox", ← projectPath cwd "firefox" f]
+      | none => pure #[]
     requireProject cwd
     let r ← runSelf (#["elab"] ++ (if argBool a "heartbeats" then #["--heartbeats"] else #[]) ++
+      (if allFiles then #["--project", "--all-files"] else #[]) ++ twoPass ++ firefoxArgs ++
       (if argBool a "why" then #["--why"] else #[]) ++ budget ++
       #["--top", toString ((argNat a "top").getD 15)] ++ files) cwd
     -- exit code 1 with a budget: declarations above it (listed), not a failure to run
@@ -1405,6 +1426,12 @@ def callTool (name : String) (a : Json) : IO Json := do
     for t in targets do
       if t.startsWith "-" then toolFail "bad_argument" s!"not a Lake target: {t}"
     let outFile ← projectPath cwd "out" (argStr a "out" |>.getD ".lake/leanprof/build-memory.json")
+    let traceArgs ← match argStr a "trace" with
+      | some f => do pure #["--trace", ← projectPath cwd "trace" f]
+      | none => pure #[]
+    let dotArgs ← match argStr a "dot" with
+      | some f => do pure #["--dot", ← projectPath cwd "dot" f]
+      | none => pure #[]
     let size (k : String) : IO (Array String) := do
       match argStr a k with
       | some v =>
@@ -1412,7 +1439,7 @@ def callTool (name : String) (a : Json) : IO Json := do
         return #[s!"--{k.replace "_" "-"}", v]
       | none => return #[]
     let args := #["build-memory", "--out", outFile, "--top", toString ((argNat a "top").getD 20)] ++
-      (← size "mem_limit") ++ (← size "max_memory") ++
+      (← size "mem_limit") ++ (← size "max_memory") ++ traceArgs ++ dotArgs ++
       (match argNat a "jobs" with | some j => #["--jobs", toString j] | none => #[]) ++
       (match argNat a "decls" with | some n => #["--decls", toString n] | none => #[]) ++
       (if argBool a "clean" then #["--clean"] else #[]) ++
@@ -1629,9 +1656,12 @@ def callTool (name : String) (a : Json) : IO Json := do
     if argStr a "base_rev" |>.isSome then
       unless ← isLakeProject (inDir cwd ((argStr a "candidate_cwd").getD ".")) do
         toolFail "not_lake_project" "base_rev needs candidate_cwd (default the project) to be a Lake project"
+    let scopesArg :=
+      let ss := argStrs a "scopes"
+      if ss.isEmpty then #[] else #["--scopes", ",".intercalate ss.toList]
     let r ← runSelf (#["measure-pair"] ++ sides ++ #["--out", outFile] ++
       opt "base_cwd" "--base-cwd" ++ opt "candidate_cwd" "--candidate-cwd" ++ opt "check_output" "--check-output" ++
-      opt "min_change" "--min-change" ++ opt "scope" "--scope" ++ (if argBool a "fixed" then #["--fixed"] else #[]) ++
+      opt "min_change" "--min-change" ++ opt "scope" "--scope" ++ scopesArg ++ (if argBool a "fixed" then #["--fixed"] else #[]) ++
       num "runs" "--runs" ++ num "warmup" "--warmup" ++ #["--"] ++ argStrs a "args") cwd
     let text := s!"session {outFile}\n{r.out}\n{tailText r.err 10}"
     if r.rc != 0 then return errorResult name (r.errorJson) text
@@ -1640,6 +1670,17 @@ def callTool (name : String) (a : Json) : IO Json := do
     let session := (← readJson? (inDir cwd outFile)).getD Json.null
     return toolResult name text (warnings := overloadWarnings session)
       ([("session", Json.str outFile), ("judge", jj)] ++ verdictFields jj)
+  | "export_radar" =>
+    let outFile ← projectPath cwd "out" (argStr a "out" |>.getD ".lake/leanprof/radar.jsonl")
+    let reports := argStrs a "reports"
+    for r in reports do notOption r
+    let pfx := (argStr a "prefix").map (fun p => if p.startsWith "-" then #[] else #["--prefix", p]) |>.getD #[]
+    let top := (argNat a "top").map (#["--top", toString ·]) |>.getD #[]
+    requireProject cwd
+    let r ← runSelf (#["export-radar", "--out", outFile] ++ pfx ++ top ++ reports) cwd
+    if r.rc != 0 then return errorResult name (r.errorJson) s!"{r.out}{r.err}"
+    let lines := ((← try IO.FS.readFile (inDir cwd outFile) catch _ => pure "").splitOn "\n").filter (!·.isEmpty) |>.length
+    return res s!"wrote {lines} Radar measurements to {outFile}\n{r.err}" [("out", Json.str outFile), ("lines", toJson lines)]
   | "judge" =>
     let files ← match argStr a "pair", argStr a "base", argStr a "new" with
       | some p, none, none => pure #[p]

@@ -16,7 +16,7 @@ while `tokens` was still used by other branches, so every `push` found the
 array shared. Moving the push into the branches that use it removed every
 copy. The fix that was merged cuts the run's allocations by 28%
 (11.9M to 8.6M) with byte-identical output.
-([Case study](https://github.com/unbalancedparentheses/leanprof/blob/main/docs/case-studies/lean-compiler-backend.md).)
+([Case study](https://github.com/lambdaclass/leanprof/blob/main/docs/case-studies/lean-compiler-backend.md).)
 
 That run used leanprof, which I've been building to find this kind of
 problem. It works on any Lake project without changes to the project:
@@ -39,9 +39,15 @@ buildWithHistory (in Std.Legacy.Range.forIn'.loop)  Examples/CopyBug.lean:17
 
 It also does allocations, failed constructor reuse and closure calls
 (`run --allocs --counters`), peak memory and freeing pauses (`stat`),
-compile cost per declaration and tactic line (`elab`, `--heartbeats` for
-exact counts), and `compare` plus a GitHub Action that fails a PR on more
-copies (or, opted in, compile heartbeats), since those counts are exact.
+compile cost per declaration, term and tactic by exact source range (`elab`,
+`--heartbeats`, `--two-pass`, `--why`, `--firefox`, type-class synthesis flame
+graphs), build critical path / slack / `-j` scaling / peak RAM (`build-memory`),
+`compare` + `export-radar` + a GitHub Action that fails a PR on more copies or
+compile heartbeats, and an MCP server (`leanprof mcp`).
+
+Interactive compile-time explorer for **all 8,624 modules of Mathlib `v4.35.0`**
+(261.55 G heartbeats, 532,932 declarations, 2.26 M exact ranges):
+https://lambdaclass.github.io/leanprof/docs/profiles/mathlib-v4.35.0-all/index.html
 
 Limits:
 
@@ -53,7 +59,7 @@ Limits:
   each function's share was 0.1–1.7 percentage points per workload, about
   the same as samply. Call and copy counts were exact in every instrumented
   mode on every workload. Sampling has no counts.
-  ([benchmark](https://github.com/unbalancedparentheses/leanprof/blob/main/bench/RESULTS.md))
+  ([benchmark](https://github.com/lambdaclass/leanprof/blob/main/bench/RESULTS.md))
 - Copies and allocations inside the precompiled `Init`/`Std`/`Lean` are
   not seen unless the code was specialized into your module, or you use
   `run --core`, which links against rewritten copies of those libraries
@@ -67,11 +73,11 @@ Limits:
 
 For compile time specifically, there is also lean-source-profiler by
 Vilin97, which records exact ranges for every term and tactic. I wrote
-[a head-to-head comparison](https://github.com/unbalancedparentheses/leanprof/blob/main/docs/case-studies/compile-time-vs-lean-source-profiler.md)
+[a head-to-head comparison](https://github.com/lambdaclass/leanprof/blob/main/docs/case-studies/compile-time-vs-lean-source-profiler.md)
 covering what each finds and where it does better.
 
-Repo: https://github.com/unbalancedparentheses/leanprof. Bug reports and
-"it reported something wrong on my project" are very welcome.
+Repo: https://github.com/lambdaclass/leanprof · Docs: https://lambdaclass.github.io/leanprof.
+Bug reports and "it reported something wrong on my project" are very welcome.
 
 ---
 
@@ -87,7 +93,7 @@ likely path is termination proofs unifying through the iterator library's
 step relation. I haven't confirmed that inside the tactic.
 `decreasing_tactic` and `get_elem_tactic` together are about a quarter of
 the library's compile heartbeats (14.4% and 9.7%).
-([Case study](https://github.com/unbalancedparentheses/leanprof/blob/main/docs/case-studies/batteries.md).)
+([Case study](https://github.com/lambdaclass/leanprof/blob/main/docs/case-studies/batteries.md).)
 
 This comes from `leanprof elab`, which reads `trace.profiler` plus a few
 `Meta` traces through `lake lean` and charges each unfold, instance attempt,
@@ -107,22 +113,20 @@ per declaration on PRs. It has a `setup` input for `lake exe cache get`.
 
 Limits:
 
-- The published case studies don't include Mathlib. They cover Batteries,
-  Verso, lean-compiler-backend, doc-gen4, lean-regex and concrete.
-  `--project` profiles the modules `lake build` builds, not tests or
-  scripts.
-- Tactic steps are placed on lines by finding their text in the source. There
-  are no column ranges, and terms aren't timed separately from their tactic.
-  lean-source-profiler does exact ranges and has published profiles of all
-  of Mathlib
-  ([comparison](https://github.com/unbalancedparentheses/leanprof/blob/main/docs/case-studies/compile-time-vs-lean-source-profiler.md)).
+- `--project` profiles the modules `lake build` builds; pass `--all-files` to
+  include tests and scripts too.
+- On Mathlib `v4.35.0`, all 8,624 modules are now profiled and browsable live
+  (261.55 G heartbeats, 2.26 M exact term & tactic ranges; `DFunLike.coe` at
+  6.42 GHB across 51,832 sites, `cat_disch` at 4.99 GHB across 8,519 calls):
+  https://lambdaclass.github.io/leanprof/docs/profiles/mathlib-v4.35.0-all/index.html.
+  2 files hit `maxHeartbeats` under tracing (their costs stop at the error).
 - Printing the trace costs. The whole command took 1.3–2.1× as long as plain
   `lean` on Batteries' heaviest files, and 3× on `String/Lemmas.lean`.
   `--counts` (Lean's `diagnostics`) can double elaboration time.
 - Times are summed over Lean's parallel elaboration, so a file's total
   exceeds its wall time. Use `--heartbeats` for anything you compare.
 
-Repo: https://github.com/unbalancedparentheses/leanprof
+Repo: https://github.com/lambdaclass/leanprof · Docs: https://lambdaclass.github.io/leanprof
 
 ---
 

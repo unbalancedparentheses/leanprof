@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://unbalancedparentheses.github.io/leanprof/schemas/live.schema.json",
+  "$id": "https://lambdaclass.github.io/leanprof/schemas/live.schema.json",
   "title": "leanprof live snapshot",
   "description": "A running program's snapshot (LEANPROF_LIVE), rewritten every interval and once at exit.",
   "type": "object",
